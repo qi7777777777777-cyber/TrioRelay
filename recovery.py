@@ -43,8 +43,11 @@ def start(db, rid):
 def remaining(started, tick, expires):
     now = time.time()
     elapsed = time.monotonic() - tick
-    if now < started or elapsed < 0:
+    if now < started:
         return 0
+    if elapsed < 0:
+        # Boot-relative ticks reset after a restart. Keep the original UTC limit.
+        return max(0, min(expires - now, 1800))
     return max(0, min(expires - now, expires - started - elapsed))
 
 

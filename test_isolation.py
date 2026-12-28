@@ -149,5 +149,9 @@ time.sleep(45)
             clock.time.return_value = 1500
             clock.monotonic.return_value = 710
             self.assertEqual(recovery.remaining(1000, 10, 2800), 1100)
+            clock.monotonic.return_value = 2
+            self.assertEqual(recovery.remaining(1000, 10, 2800), 1300)
+            clock.time.return_value = 2801
+            self.assertEqual(recovery.remaining(1000, 10, 2800), 0)
             clock.time.return_value = 900
             self.assertEqual(recovery.remaining(1000, 10, 2800), 0)
