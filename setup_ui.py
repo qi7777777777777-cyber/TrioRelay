@@ -23,9 +23,9 @@ class ToolsDialog(QDialog):
         self.setMinimumWidth(570)
         box = QVBoxLayout(self)
         box.setSpacing(12)
-        box.addWidget(QLabel("本机演示可以直接使用，不需要安装下列工具。"))
+        box.addWidget(QLabel("自动查找本机工具。核对路径后点击「确认并检查」保存配置。"))
         box.addWidget(
-            QLabel("实际派单需要 Agent Bridge、Codex、Antigravity（Gemini）和 Claude。")
+            QLabel("协作需要 Agent Bridge、Codex、Antigravity（Gemini）及 Claude。请在各自客户端登录。")
         )
         box.addWidget(QLabel("1   选择你信任的 Agent Bridge 程序"))
         row = QHBoxLayout()

@@ -115,19 +115,22 @@ class Live(QWidget):
     event = Signal(str, object)
     workers_checked = Signal(object, str)
 
-    def __init__(self, shell, button, icon):
+    def __init__(self, shell, button, icon, *, accounts_only=False):
         super().__init__(shell)
         self.shell = shell
         self.icon = icon
         self.s = shell.s
         self.db = self.s.db
         rpc.setup(self.db)
-        import project_flow as pf
-        self.flow = pf
-        pf.setup(self.db)
-        self.s.finished.connect(lambda *_: QTimer.singleShot(0, self.sync))
-        self.s.changed.connect(self.progress)
-        self.s.finished.connect(self.progress)
+        self.accounts_only = accounts_only
+        self.flow = None
+        if not accounts_only:
+            import project_flow as pf
+            self.flow = pf
+            pf.setup(self.db)
+            self.s.finished.connect(lambda *_: QTimer.singleShot(0, self.sync))
+            self.s.changed.connect(self.progress)
+            self.s.finished.connect(self.progress)
         self.root = Path(self.db.execute("pragma database_list").fetchone()[2]).parent
         self.slot = 0
         self.names = ["主账号", "第二账号", "Claude", "Gemini"]
@@ -187,6 +190,9 @@ class Live(QWidget):
         self.connect = QPushButton("连接 ChatGPT 账号")
         self.connect.clicked.connect(self.accounts)
         center.addWidget(self.connect, 0, Qt.AlignCenter)
+        self.configure = QPushButton("一键配置协作工具")
+        self.configure.clicked.connect(lambda: self.s.setup_tools())
+        center.addWidget(self.configure, 0, Qt.AlignCenter)
         center.addStretch()
         box.addWidget(self.blank, 1)
         self.status = QLabel()
@@ -319,9 +325,9 @@ class Live(QWidget):
         self.shell.copy.setToolTip("复制对话")
 
     def sync(self):
-        plan = self.flow.current(self)
+        plan = self.flow.current(self) if self.flow else None
         running = plan and self.s.active == plan[0]
-        draft = not self.s.active and self.flow.pending(self)
+        draft = self.flow and not self.s.active and self.flow.pending(self)
         self.project_button.setVisible(bool(draft or (plan and plan[1] != "通过")))
         self.project_button.setEnabled(bool(running or (not self.busy and not self.s.active)))
         self.project_button.setText("暂停计划" if running else "查看计划" if draft else "继续计划")
@@ -336,6 +342,8 @@ class Live(QWidget):
         self.choose.setEnabled(not self.busy)
         self.account.setText(self.names[self.slot][:12] + "  ⌄")
         self.connect.setVisible(not self.profile and not self.busy)
+        self.configure.setVisible(bool(self.flow and not self.busy and
+            not self.checking_workers and (not self.workers or self.account_errors.get(2))))
         self.connect.setText("检查已保存的账号" if self.remembered else "连接 ChatGPT 账号")
         self.plus.setEnabled(not self.busy and (not model or model[2]))
         self.send.setIcon(self.icon("stop" if self.busy else "send"))
@@ -390,6 +398,8 @@ class Live(QWidget):
         return goal if "```" not in goal and len(goal) <= 5000 else ""
 
     def jobs(self):
+        if not self.flow:
+            return []
         rows = self.db.execute("""
             SELECT m.mid, j.uid, j.status,
                 (SELECT detail FROM activity WHERE uid=j.uid AND
@@ -457,7 +467,7 @@ class Live(QWidget):
             if goal:
                 reply = reply.split("```triorelay-task")[0] + "\n\n**任务方案**\n\n" + goal
             try:
-                plan = self.flow.parse(reply)
+                plan = self.flow.parse(reply) if self.flow else None
             except ValueError:
                 plan = None
             if plan:
@@ -601,12 +611,12 @@ class Live(QWidget):
                 self.observed[i] = datetime.now().strftime("%H:%M")
         if error and self.s.isVisible():
             self.worker_retry.start(60000)
-        self.update_pane()
+        self.sync()
 
     def accounts(self):
         if self.pane:
             return
-        if self.workers_updated is not None and time.monotonic() - self.workers_updated >= 300:
+        if self.flow and self.workers_updated is not None and time.monotonic() - self.workers_updated >= 300:
             self.check_workers()
         dlg = self.pane = Accounts(self)
         self.update_pane()
@@ -815,7 +825,7 @@ class Live(QWidget):
             # Return only the state, never automatically upload local reports.
             status = jobs[-1][1].split(" · ", 1)[0]
             text = f"【TrioRelay 最近一次已派任务状态：{status}】\n" + text
-            plan = self.flow.current(self)
+            plan = self.flow.current(self) if self.flow else None
             if plan:
                 facts = self.flow.context(self.db, plan[0], compact=True)
                 text = f"【本对话已确认计划和验收摘要，仅作背景，不授权执行】\n{facts}\n【用户消息】\n" + text
@@ -860,6 +870,8 @@ class Live(QWidget):
                 else:
                     with rpc.Server(slot, root, binary) as server:
                         if op == "talk":
+                            if self.accounts_only:
+                                server.chat_only = True
                             result = server.talk(
                                 *args[:-1], emit, stop, effort=args[-1]
                             )
@@ -947,7 +959,7 @@ class Live(QWidget):
             self.history()
             if exhausted and not self.cancel.is_set():
                 self.route("limit")
-            if kind == "done" and value == "完成" and mid is not None and self.active():
+            if self.flow and kind == "done" and value == "完成" and mid is not None and self.active():
                 reply = self.db.execute("SELECT reply FROM chat_messages WHERE mid=? AND cid=?",
                                         (mid, self.cid)).fetchone()
                 goal = self.proposal(reply[0]) if reply else ""

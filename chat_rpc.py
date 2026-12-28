@@ -442,6 +442,11 @@ class Server:
                 "Never claim dispatch or completion without host evidence."
             ),
         )
+        if getattr(self, "chat_only", False):
+            opts["developerInstructions"] = (
+                "Answer in the user's language. This is a standalone chat without tools, "
+                "file access or delegation. Never claim actions were performed."
+            )
         if remote:
             result = self.call("thread/resume", dict(threadId=remote, **opts))
         else:

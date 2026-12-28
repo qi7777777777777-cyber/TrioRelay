@@ -193,6 +193,7 @@ class Accounts(QDialog):
         self.updated = label()
         title.addWidget(self.updated)
         self.setup_btn = action("工具检测", self.tools, 72, "link")
+        self.setup_btn.setVisible(not live.accounts_only)
         title.addWidget(self.setup_btn)
         self.add_btn = action("＋ 添加账号", self.add_account, 105, "main")
         title.addWidget(self.add_btn)
@@ -258,6 +259,10 @@ class Accounts(QDialog):
     def add_row(self, i):
         grid = self.grid
         live = self.live
+        if live.accounts_only and i in (2, 3):
+            self.cards.append(None)
+            live.actions.append(None)
+            return
         if i:
             divider = QFrame()
             divider.setObjectName("divider")
@@ -319,6 +324,9 @@ class Accounts(QDialog):
         new = menu.addAction("ChatGPT · 新建独立登录")
         claude = menu.addAction("Claude · 连接本机账号")
         gemini = menu.addAction("Gemini · 连接本机账号")
+        if self.live.accounts_only:
+            claude.setVisible(False)
+            gemini.setVisible(False)
         choice = menu.exec(self.add_btn.mapToGlobal(self.add_btn.rect().bottomLeft()))
         menu.deleteLater()
         if choice == new:
@@ -384,7 +392,10 @@ class Accounts(QDialog):
         )
         self.feedback.setText(warning)
         self.feedback.setVisible(bool(warning))
-        for i, (name, plan, sub, meters, state, more) in enumerate(self.cards):
+        for i, card in enumerate(self.cards):
+            if card is None:
+                continue
+            name, plan, sub, meters, state, more = card
             is_gpt = i not in (2, 3)
             info = live.profiles.get(i) if is_gpt else live.workers.get(i)
             button = live.actions[i]

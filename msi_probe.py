@@ -8,7 +8,7 @@ import hashlib
 import sqlite3
 import tempfile
 
-if __name__ != "__main__" or sys.argv[1:] not in (["--test-install"], ["--test-upgrade-030"]) or not __debug__:
+if __name__ != "__main__" or sys.argv[1:] not in (["--test-install"], ["--test-upgrade-030"], ["--test-upgrade-031"]) or not __debug__:
     raise SystemExit(
         "Explicit --test-install required. This installs and removes both test MSIs."
     )
@@ -16,7 +16,7 @@ from pathlib import Path
 import build_msi as b
 
 src = Path(__file__).resolve().parent
-old = "0.3.0" if sys.argv[1] == "--test-upgrade-030" else "0.2.0"
+old = {"--test-upgrade-031":"0.3.1","--test-upgrade-030":"0.3.0"}.get(sys.argv[1],"0.2.0")
 new = b.VERSION
 app = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "TrioRelay"
 
@@ -33,7 +33,7 @@ def shelldir(n):
 
 links = [shelldir(n) / "TrioRelay.lnk" for n in (16, 2)]
 assert not any(x.exists() for x in [app] + links)
-assert all(state(v) == -1 for v in ("0.2.0", "0.2.1", "0.3.0", new))
+assert all(state(v) == -1 for v in ("0.2.0", "0.2.1", "0.3.0", "0.3.1", new))
 assert ctypes.windll.msi.MsiEnumRelatedProductsW(
     b.UPGRADE, 0, 0, ctypes.create_unicode_buffer(39)) == 259
 
