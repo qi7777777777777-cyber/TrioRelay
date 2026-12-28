@@ -9,11 +9,13 @@ import subprocess
 import zipfile
 import build_msi as base
 
+PLUGIN_VERSION = "0.4.1-preview.3"
+
 COMMON = {"plugin_host.py", "setup_tools.py"}
 MODULES = {
     "Agents": COMMON
     | set(
-        "plugin_agents.py workflow.py adapter.py recovery.py team.py ledger_link.py changes.py verification.py winjob.py space_manager.py grants.py board.py project_flow.py setup_ui.py".split()
+        "plugin_agents.py continuity.py task_memory.py workflow.py adapter.py recovery.py team.py ledger_link.py changes.py verification.py winjob.py space_manager.py grants.py board.py project_flow.py setup_ui.py".split()
     ),
     "Accounts": COMMON
     | set(
@@ -24,11 +26,11 @@ MODULES = {
 
 def plugin(kind, target, dest):
     label = "多 Agent 协作" if kind == "Agents" else "多账号切换"
-    entry = f"import sys\nfrom pathlib import Path\nsys.path.insert(0,str(Path(sys.prefix).parent/'app'))\nfrom plugin_host import main\nmain({kind!r},{base.VERSION!r})\n"
-    name = f"TrioRelay-{kind}-{base.VERSION}-win-x64"
+    entry = f"import sys\nfrom pathlib import Path\nsys.path.insert(0,str(Path(sys.prefix).parent/'app'))\nfrom plugin_host import main\nmain({kind!r},{PLUGIN_VERSION!r})\n"
+    name = f"TrioRelay-{kind}-{PLUGIN_VERSION}-win-x64"
     manifest = dict(
         id="triorelay-" + kind.lower(),
-        version=base.VERSION,
+        version=PLUGIN_VERSION,
         name=label,
         platform="windows-x64",
         launch="Start.cmd",
@@ -42,12 +44,16 @@ def plugin(kind, target, dest):
         if kind == "Agents"
         else "只需本机 Codex 官方客户端。点击「管理账号」核对主账号，按需添加独立登录。新聊天会在可用 GPT 账号间按序切换。旧会话、附件不自动转发。仅影响插件内的请求，不替换其他应用的默认认证。无需 Agent Bridge。"
     )
-    intro = f"""# TrioRelay · {label} {base.VERSION}
+    intro = f"""# TrioRelay · {label} {PLUGIN_VERSION}
 
 完整解压后双击 Start.cmd。无需安装完整版、系统 Python 或 uv。支持 Windows x64。
 {note}
 
 ## 可选 MCP 接入
+
+{"换账号或对话压缩后，点击「复制交接指令」并粘到允许访问该项目的聊天。triorelay_agent_handoff 按编号读取原目标、约定、下一步和证据，不读取聊天全文。自动预算仅限制插件派单的历史报告，不能改变宿主已经加载的对话。" if kind == "Agents" else ""}
+
+{"协作任务启动后，可将窗口中的任务编号复制到原聊天，让助手调用 triorelay_agent_status 查询任务状态及各步状态。只读取本机记录，不会重复派单。运行中是上一次保存的状态，不能据此判断进程仍在线。" if kind == "Agents" else ""}
 
 双击 MCP-Config.cmd 查看当前目录对应的配置。复制到支持本地 stdio MCP 的宿主，已有其他服务器时仅合并 mcpServers 下的新条目。移动目录后重新生成。工具 open_triorelay_{kind.lower()} 打开本机界面，可带 draft 文本（最多 5000 字），由用户核对和操作。已打开时请先关闭旧窗口。工具不直接执行任务、转发凭据或返回聊天内容。宿主若不支持 MCP，仍可直接启动。
 
@@ -163,7 +169,7 @@ def verify(kind, archive, folder):
     lines = run(
         "--mcp", b"".join(json.dumps(req).encode() + b"\n" for req in requests)
     ).splitlines()
-    assert json.loads(lines[0])["result"]["serverInfo"]["version"] == base.VERSION
+    assert json.loads(lines[0])["result"]["serverInfo"]["version"] == PLUGIN_VERSION
     assert (
         json.loads(lines[1])["result"]["tools"][0]["name"]
         == "open_triorelay_" + kind.lower()

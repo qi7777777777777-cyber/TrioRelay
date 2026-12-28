@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "triorelay-agents": {
+      "args": [
+        "-I",
+        "-B",
+        "-m",
+        "triorelay_plugin",
+        "--mcp"
+      ],
+      "command": "__AGENTS_ROOT__/runtime/python.exe"
+    }
+  }
+}

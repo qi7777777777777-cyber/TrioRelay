@@ -1,5 +1,14 @@
 # TrioRelay
 
+桌面端暂时冻结在 [0.4.0](https://github.com/qi7777777777777-cyber/TrioRelay/releases/tag/v0.4.0)。后续优先在实际项目中完善插件。[0.4.1-preview.3](https://github.com/qi7777777777777-cyber/TrioRelay/releases/tag/v0.4.1-preview.3) 提供两个独立的 Windows x64 ZIP。按需解压 Agents 或 Accounts，双击 Start.cmd。无需安装桌面端。
+
+### 在 Codex 中接入协作摘要
+
+1. 将 Agents 包解压到固定、无空格的目录，例如 `D:/Tools/TrioRelay-Agents`。确认目录下有 `runtime/python.exe`。
+2. 复制本仓库的 [codex-template](codex-template) 到本地独立目录，保留隐藏文件。将副本中 `plugins/triorelay-agents/.mcp.json` 和 `plugins/triorelay-agents/hooks/hooks.json` 的 `__AGENTS_ROOT__` 替换成上一步目录，使用正斜杠。
+3. 在终端运行 `codex plugin marketplace add <副本目录>` 和 `codex plugin add triorelay-agents@triorelay-local`。如已配置同名市场，先核对原路径，避免覆盖。
+4. 在 Codex 的 `/hooks` 中核对 SessionStart、UserPromptSubmit 的命令和路径，再决定是否信任。钩子可在沙箱外执行。只有已绑定原聊天的任务才能按线程恢复，安装 ZIP 本身不会自动注册钩子。
+
 [产品需求](docs/product.md) · [当前进度与验收](docs/progress.md) · [接手约定](AGENTS.md) · [技术沿革](docs/roadmap.md)
 
 从源码启动用 `start.cmd`。开发时运行 `check.cmd` 检查本地回归。线上派单和安装包需要分别验证。

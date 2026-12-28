@@ -1,0 +1,27 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "command": "__AGENTS_ROOT__/runtime/python.exe -I -B -m triorelay_plugin --hook",
+            "timeout": 5,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "command": "__AGENTS_ROOT__/runtime/python.exe -I -B -m triorelay_plugin --hook",
+            "timeout": 5,
+            "type": "command"
+          }
+        ],
+        "matcher": "resume|compact"
+      }
+    ]
+  }
+}

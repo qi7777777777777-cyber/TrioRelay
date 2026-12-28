@@ -17,7 +17,7 @@ VERSION = "0.4.0"
 UPGRADE = "{9D992C45-E614-47C2-89B2-55A6628B5A87}"
 SOURCES = """account_panel.py account_usage.py adapter.py board.py board_ui.py chat_rpc.py chat_search.py chat_ui.py model_picker.py conversation.py grants.py recovery.py space_manager.py space_ui.py studio.py team.py
 verification.py winjob.py workflow.py ledger_link.py changes.py inspector.py setup_tools.py setup_ui.py LICENSE
-project_flow.py RELEASE.md requirements.lock build_msi.py""".split()
+project_flow.py task_memory.py RELEASE.md requirements.lock build_msi.py""".split()
 
 
 def stage(target):

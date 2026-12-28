@@ -1,0 +1,17 @@
+{
+  "name": "triorelay-local",
+  "plugins": [
+    {
+      "category": "Productivity",
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "name": "triorelay-agents",
+      "source": {
+        "path": "./plugins/triorelay-agents",
+        "source": "local"
+      }
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 """Independent local team console. Use the same durable execution graph as Studio."""
 
 import json
+import sqlite3
 from pathlib import Path
 import threading
 from PySide6.QtCore import Signal, Qt
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QComboBox,
 )
 import workflow as w
+import continuity
 import project_flow as plans
 from setup_ui import ToolsDialog
 
@@ -37,6 +39,8 @@ class Window(QWidget):
         plans.setup(self.db)
         self.stop = None
         self.uid = None
+        self.origin_thread = None
+        self.bound_thread = None
         layout = QVBoxLayout(self)
         row = QHBoxLayout()
         layout.addLayout(row)
@@ -79,6 +83,18 @@ class Window(QWidget):
         )
         row.addWidget(self.history, 1)
         self.resume = add(row, "恢复所选任务", self.restart)
+        self.task_id = QLineEdit()
+        self.task_id.setReadOnly(True)
+        self.task_id.setPlaceholderText("任务开始后，可复制编号回到原聊天查询进度")
+        self.task_id.setAccessibleName("任务编号")
+        handoff_row = QHBoxLayout()
+        handoff_row.addWidget(self.task_id)
+        self.copy_link = add(handoff_row, "复制交接指令", self.copy_handoff)
+        self.copy_link.setEnabled(False)
+        self.task_id.textChanged.connect(
+            lambda value: self.copy_link.setEnabled(bool(value))
+        )
+        layout.addLayout(handoff_row)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         layout.addWidget(self.log, 3)
@@ -120,6 +136,10 @@ class Window(QWidget):
             f"{folder}\n\n与 Codex、Claude、Gemini 共享目标和项目，允许修改并执行 Python 测试，可能消耗额度。请核对详情。"
         )
         box.setDetailedText(text)
+        if self.origin_thread:
+            box.setInformativeText(
+                "确认后将任务摘要关联发起聊天。该聊天换号恢复时也可读取目标、约定和进度。"
+            )
         box.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
         box.setDefaultButton(QMessageBox.Cancel)
         return box.exec() == QMessageBox.Yes
@@ -128,6 +148,7 @@ class Window(QWidget):
         if self.stop:
             return
         try:
+            continuity.ensure_free(self.db, self.origin_thread)
             folder = Path(w.allowed(self.folder.text()))
             text = self.goal.toPlainText().strip()
             if not text:
@@ -192,16 +213,35 @@ class Window(QWidget):
         if state in plans.board.FINAL or state == "人工终止":
             self.log.appendPlainText("该任务已结束。")
             return
-        if self.confirm(folder, text):
-            self.launch(uid, multi)
+        if self.origin_thread:
+            self.log.appendPlainText("当前有待确认的聊天草稿，请从独立窗口恢复旧任务。")
+            return
+        if not continuity.can_resume(self.db, uid, multi):
+            self.log.appendPlainText("任务正在运行或回执不明，已阻止重复恢复。")
+            return
+        if self.confirm(folder, text) and continuity.can_resume(self.db, uid, multi):
+            self.launch(uid, multi, restoring=True)
 
     def halt(self):
         if self.stop:
             self.stop.set()
         self.pause.setEnabled(False)
 
+    def copy_handoff(self):
+        from PySide6.QtWidgets import QApplication
+
+        if self.task_id.text():
+            QApplication.clipboard().setText(
+                "请调用 triorelay_agent_handoff 读取任务 "
+                + self.task_id.text()
+                + " 的交接摘要，核对原目标、证据和下一步，不要重复派单。"
+            )
+
     def refresh(self, *_):
+        if self.stop and self.bound_thread:
+            self.save_memory()
         item = (self.uid, self.multi) if self.stop else self.history.currentData()
+        self.task_id.setText(item[0] if item else "")
         if not item:
             return
         uid, multi = item
@@ -241,9 +281,14 @@ class Window(QWidget):
             b.setEnabled(not busy)
         self.pause.setEnabled(busy)
 
-    def launch(self, uid, multi):
+    def launch(self, uid, multi, restoring=False):
+        self.bound_thread = None if restoring else self.origin_thread
+        if self.bound_thread:
+            continuity.snapshot(self.db, self.bound_thread, uid, bind=True)
+            self.origin_thread = None
         self.uid, self.multi = uid, multi
         self.stop = stop = threading.Event()
+        self.task_id.setText(uid)
         self.controls(True)
 
         def work():
@@ -275,7 +320,15 @@ class Window(QWidget):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def save_memory(self):
+        try:
+            continuity.snapshot(self.db, self.bound_thread, self.uid)
+        except (sqlite3.Error, ValueError, KeyError, TypeError):
+            self.task_id.setToolTip("交接快照暂未更新，恢复时会重新查询任务记录。")
+
     def finish(self, result):
+        if self.bound_thread:
+            self.save_memory()
         self.stop = None
         self.controls(False)
         self.reload()

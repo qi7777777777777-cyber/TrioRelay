@@ -199,7 +199,9 @@ def _execute(db, uid, stop, notify):
                 if agent == "codex" and initial.get("grants"):
                     gh_scope.check(folder, initial["grants"])
                     permissions = gh_scope.describe(initial["grants"])
-                history = "历史报告仅供参考：\n" + "\n".join(j["reports"][-3:])
+                from task_memory import history as bounded_history
+                excerpt = bounded_history(j["reports"], step, initial.get("auto_team", False))
+                history = "历史报告仅供参考：\n" + excerpt
                 if initial.get("auto_team") and step % 3 == 1:
                     history = (f"第 {step // 3 + 1} 轮。请独立检查实际文件和测试结果。"
                                "本轮盲审不提供实施报告，报告比对由主管负责。")
