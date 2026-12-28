@@ -9,6 +9,47 @@ import chat_rpc as rpc
 
 
 class Protocol(unittest.TestCase):
+    def test_transient_network_event_does_not_submit_again(self):
+        from collections import deque
+        from pathlib import Path
+        client = rpc.Server.__new__(rpc.Server)
+        client.folder = Path(".")
+        client.events = deque({"method":"error", "params":{
+            "threadId":"t", "turnId":"z", "willRetry":retry,
+            "error":{"message":"network timeout private"}}} for retry in (True, False))
+        events = []
+        with patch.object(client, "profile", return_value={"identity":"mine"}), \
+             patch.object(client, "call", side_effect=[{"thread":{"id":"t"}},{"turn":{"id":"z"}}]) as call:
+            with self.assertRaisesRegex(rpc.ChatError, "网络"):
+                client.talk("mine","model",None,"text",[],lambda k,v:events.append(k),threading.Event())
+            self.assertEqual(events, ["thread","retrying"])
+            self.assertEqual(call.call_count, 2)
+
+    def test_persistent_wait_uses_matching_turn_activity(self):
+        from collections import deque
+        from pathlib import Path
+        client = rpc.Server.__new__(rpc.Server)
+        client.folder = Path(".")
+        client.events = deque()
+        now = [0]
+        deadlines = []
+        def receive(end):
+            deadlines.append(end)
+            now[0] += 700
+            self.assertLess(now[0], end)
+            base = {"threadId":"t", "turnId":"z"}
+            if len(deadlines) == 3:
+                return {"method":"turn/completed","params":dict(base, turn={"id":"z","status":"completed"})}
+            return {"method":"item/agentMessage/delta","params":dict(base,delta="ok")}
+        with patch.object(client, "profile", return_value={"identity":"mine"}), \
+             patch.object(client, "call", side_effect=[{"thread":{"id":"t"}},{"turn":{"id":"z"}}]) as call, \
+             patch.object(client, "receive", side_effect=receive), \
+             patch.object(rpc.time, "monotonic", side_effect=lambda:now[0]):
+            self.assertEqual(client.talk("mine","model",None,"text",[],lambda *_:None,
+                                         threading.Event(), effort="persistent"),"完成")
+            self.assertEqual(deadlines, [1800,2500,3200])
+            self.assertEqual(call.call_count, 2)
+
     def test_explicit_auth_failure_takes_priority_and_refreshes_only_once(self):
         client = rpc.Server.__new__(rpc.Server)
         client.seq = 0

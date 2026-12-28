@@ -21,6 +21,22 @@ class AuthorizationError(ChatError):
     pass
 
 
+def check_service_error(error):
+    """Classify known failures without exposing raw server messages."""
+    if not isinstance(error, dict):
+        return
+    message = str(error.get("message", "")).casefold()
+    if error.get("code") == 401 or any(key in message for key in (
+        "unauthorized", "token expired", "invalid_grant", "invalid refresh token"
+    )):
+        raise AuthorizationError("官方授权未通过，请在订阅账号中核对登录")
+    if any(key in message for key in (
+        "network", "timeout", "timed out", "dns", "connection refused",
+        "stream disconnected", "error sending request", "failed to connect"
+    )):
+        raise ChatError("网络连接失败，请检查网络后重试。TrioRelay 未重新派单。")
+
+
 def setup(db):
     db.executescript("""
     CREATE TABLE IF NOT EXISTS chats(cid TEXT PRIMARY KEY,slot INTEGER,owner TEXT,
@@ -245,14 +261,7 @@ class Server:
                 self.events.append(packet)
             elif packet.get("id") == self.seq:
                 if "error" in packet:
-                    error = packet["error"]
-                    message = str(error.get("message", "")).casefold()
-                    if error.get("code") == 401 or any(key in message for key in (
-                        "unauthorized", "token expired", "invalid_grant", "invalid refresh token"
-                    )):
-                        raise AuthorizationError("官方授权未通过，请在订阅账号中核对登录")
-                    if any(key in message for key in ("network", "timeout", "timed out", "dns", "connection refused")):
-                        raise ChatError("网络连接失败，请稍后重试，登录状态尚未核实")
+                    check_service_error(packet["error"])
                     raise ChatError(
                         f"{method} 请求失败（{packet['error'].get('code')}），请检查登录与服务版本"
                     )
@@ -268,13 +277,15 @@ class Server:
             "plan": a.get("planType") or "未知",
         }
 
-    def inspect(self):
+    def active_profile(self):
         try:
             info = self.profile()
         except AuthorizationError:
             info = {}
-        if not info:
-            info = self.profile(refresh=True)
+        return info or self.profile(refresh=True)
+
+    def inspect(self):
+        info = self.active_profile()
         if not info:
             return {}
         models = self.call("model/list", {"limit": 100})["data"]
@@ -334,7 +345,7 @@ class Server:
         raise ChatError("已取消登录")
 
     def talk(self, owner, model, remote, text, images, emit, stop, effort=None):
-        if self.profile().get("identity") != owner:
+        if self.active_profile().get("identity") != owner:
             raise ChatError("登录状态变化，请重新读取账号。消息未发送")
         opts = dict(
             cwd=str(self.folder),
@@ -376,7 +387,8 @@ class Server:
             params["effort"] = effort
         data = self.call("turn/start", params)
         turn = data["turn"]["id"]
-        end = time.monotonic() + 300
+        idle = 1800 if effort == "persistent" else 300
+        end = time.monotonic() + idle
         stopping = False
         received = False
         while time.monotonic() < end:
@@ -396,6 +408,13 @@ class Server:
             if p.get("threadId") != thread or p.get("turnId", turn) != turn:
                 continue
             method = e["method"]
+            if not stopping and method.startswith("item/") and p.get("turnId") == turn:
+                end = time.monotonic() + idle
+            if method == "error" and p.get("turnId") == turn:
+                if p.get("willRetry") is True:
+                    emit("retrying", "官方客户端正在重试本轮请求，可点击停止。")
+                elif p.get("willRetry") is False:
+                    check_service_error(p.get("error"))
             if method == "item/agentMessage/delta":
                 received = True
                 emit("delta", p["delta"])
@@ -411,6 +430,7 @@ class Server:
                 if state == "interrupted":
                     return "已停止"
                 if state != "completed" or not received:
+                    check_service_error(p["turn"].get("error"))
                     raise ChatError("本轮没有成功完成，请检查模型、网络及可用额度")
                 return "完成"
         raise ChatError("等待回复超时，未重发")

@@ -695,6 +695,8 @@ class Live(QWidget):
                                 lambda url: emit("login_url", url), stop
                             )
                 emit("done", result)
+            except rpc.AuthorizationError as exc:
+                emit("auth_error", str(exc))
             except rpc.ChatError as exc:
                 emit("error", str(exc))
             except Exception:
@@ -719,6 +721,10 @@ class Live(QWidget):
                 self.render()
 
     def process(self, kind, value):
+        if kind == "retrying":
+            if self.busy == "talk" and not self.cancel.is_set():
+                self.status.setText(value)
+            return
         if kind == "login_url":
             if not self.cancel.is_set():
                 QDesktopServices.openUrl(QUrl(value))
@@ -733,6 +739,9 @@ class Live(QWidget):
                     "UPDATE chats SET remote=? WHERE cid=?", (value, self.cid)
                 )
             return
+        auth_failed = kind == "auth_error"
+        if auth_failed:
+            kind = "error"
         op = self.busy
         self.busy = None
         if op != "talk":
@@ -766,14 +775,14 @@ class Live(QWidget):
             self.workers = value if kind == "done" else {}
         elif op in ("inspect", "login"):
             restoring, self.restoring = self.restoring, None
-            if restoring and self.restore_retry and kind == "error" and not self.cancel.is_set():
+            if restoring and self.restore_retry and kind == "error" and not auth_failed and not self.cancel.is_set():
                 self.restore_retry = False
                 self.restoring = restoring
                 self.work("inspect", self.target)
                 self.status.setText("正在重新检查已保存的账号…")
                 return
             if restoring and kind == "error":
-                self.restore_error = "账号记录已保留，暂时无法连接。请在订阅账号中重试。 " + str(value)
+                self.restore_error = "账号记录已保留。" + str(value)
                 self.status.setText(self.restore_error)
             if restoring and kind == "done" and value and value["identity"] != restoring:
                 self.restore_error = "客户端账号已切换，请在订阅账号中确认后连接"
