@@ -15,6 +15,15 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -r requirements.lock
+      - name: Normalize the Windows temporary directory for path integrity checks
+        shell: pwsh
+        run: |
+          python -c "import tempfile,pathlib; p=pathlib.Path(tempfile.gettempdir()); print('Default TEMP uses an alias:',p != p.resolve(strict=True))"
+          $dir = python -c "import os,pathlib,tempfile; print(pathlib.Path(tempfile.mkdtemp(prefix='trio-', dir=os.environ['RUNNER_TEMP'])).resolve(strict=True))"
+          if ($LASTEXITCODE -ne 0 -or !$dir) { throw 'Cannot create test directory' }
+          foreach ($key in 'TEMP','TMP','TMPDIR') {
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "$key=$dir" -Encoding utf8
+          }
       - run: python -B -m unittest discover -v
       - run: python -B crash_probe.py
       - run: python -B gui_probe.py
