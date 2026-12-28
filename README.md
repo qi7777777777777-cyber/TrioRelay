@@ -53,7 +53,7 @@ TrioRelay is a Windows desktop coordinator for implementation, independent revie
 
 ## Windows 安装包 · 0.3 预览版
 
-1. 拿到可信来源的 `TrioRelay-0.3.0-win-x64.msi` 后双击安装。预览包未签名，请先核对发布者提供的 SHA256。遇到安全警告且无法确认来源时请停止安装。
+1. 拿到可信来源的 `TrioRelay-0.3.1-win-x64.msi` 后双击安装。预览包未签名，请先核对发布者提供的 SHA256。遇到安全警告且无法确认来源时请停止安装。
 2. 从桌面或开始菜单打开 **TrioRelay**，从「订阅账号」连接官方客户端。成功后重启自动检查上次账号，客户端变更需要重新确认。
 3. 想让模型实际工作时，打开左侧 **工具检测**。核对发现的 Agent Bridge 路径，或点击 **浏览** 选择可信的 agent-bridge.exe，再点 **确认并检查**。工具状态由 Bridge 提供，找到文件不保证账号已登录。检查成功后会在本机记住路径和文件指纹，程序更新后需要重新确认。
 

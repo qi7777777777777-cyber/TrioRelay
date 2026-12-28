@@ -8,7 +8,7 @@ import hashlib
 import sqlite3
 import tempfile
 
-if __name__ != "__main__" or sys.argv[1:] != ["--test-install"] or not __debug__:
+if __name__ != "__main__" or sys.argv[1:] not in (["--test-install"], ["--test-upgrade-030"]) or not __debug__:
     raise SystemExit(
         "Explicit --test-install required. This installs and removes both test MSIs."
     )
@@ -16,7 +16,7 @@ from pathlib import Path
 import build_msi as b
 
 src = Path(__file__).resolve().parent
-old = "0.2.0"
+old = "0.3.0" if sys.argv[1] == "--test-upgrade-030" else "0.2.0"
 new = b.VERSION
 app = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "TrioRelay"
 
@@ -33,7 +33,9 @@ def shelldir(n):
 
 links = [shelldir(n) / "TrioRelay.lnk" for n in (16, 2)]
 assert not any(x.exists() for x in [app] + links)
-assert state(old) == state(new) == -1
+assert all(state(v) == -1 for v in ("0.2.0", "0.2.1", "0.3.0", new))
+assert ctypes.windll.msi.MsiEnumRelatedProductsW(
+    b.UPGRADE, 0, 0, ctypes.create_unicode_buffer(39)) == 259
 
 
 def install(ver, remove=False):
@@ -95,6 +97,10 @@ if($link.TargetPath -ne (Join-Path $env:LOCALAPPDATA 'Programs\\TrioRelay\\pytho
             h, f = row.split("  ", 1)
             assert hashlib.sha256((app / f).read_bytes()).hexdigest() == h, f
         print(len(rows), "installed files verified", flush=True)
+        if ver == new:
+            for name in b.SOURCES:
+                assert (app / "app" / name).read_bytes() == (src / name).read_bytes(), name
+            print("packaged sources match", len(b.SOURCES), flush=True)
 
 
 def smoke():

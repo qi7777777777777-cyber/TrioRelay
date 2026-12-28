@@ -13,11 +13,11 @@ import msilib as m
 from msilib import schema, sequence
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 UPGRADE = "{9D992C45-E614-47C2-89B2-55A6628B5A87}"
 SOURCES = """account_panel.py account_usage.py adapter.py board.py board_ui.py chat_rpc.py chat_ui.py model_picker.py conversation.py grants.py recovery.py space_manager.py space_ui.py studio.py team.py
 verification.py winjob.py workflow.py ledger_link.py changes.py inspector.py setup_tools.py setup_ui.py README.md LICENSE
-docs/roadmap.md docs/desktop-evidence.png docs/desktop-live.png docs/desktop-changes.png requirements.lock build_msi.py""".split()
+AGENTS.md docs/product.md docs/progress.md docs/roadmap.md docs/desktop-evidence.png docs/desktop-live.png docs/desktop-changes.png requirements.lock build_msi.py""".split()
 
 
 def stage(target):
