@@ -55,8 +55,8 @@ class SpaceTests(unittest.TestCase):
                     side_effect=lambda q, *_: "ok\n" + q["tag"] + " DONE",
                 ),
             ):
-                self.assertEqual(w.execute(d, uid, threading.Event()), "通过")
-            self.assertFalse(sm.owned(uid, "temp").exists())
+                self.assertEqual(w.execute(d, uid, threading.Event()), "待人工验收")
+            self.assertTrue((sm.owned(uid, "temp") / "throwaway").exists())
 
     def test_approval(self):
         p, b = sm.register(self.uid, self.project)

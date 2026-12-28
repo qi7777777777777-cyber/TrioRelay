@@ -2,22 +2,7 @@ import os
 import json
 import time
 import subprocess
-from pathlib import Path
-
-
-def bridge_path():
-    value = os.environ.get("TRIORELAY_BRIDGE", "").strip()
-    path = Path(value)
-    if (
-        not value
-        or not path.is_absolute()
-        or not path.is_file()
-        or path.suffix.lower() != ".exe"
-    ):
-        raise ValueError(
-            "请先把 TRIORELAY_BRIDGE 设置为可信的 Agent Bridge 可执行文件绝对路径"
-        )
-    return path.resolve(strict=True)
+from setup_tools import configured as bridge_path
 
 
 def preflight(folder, agent):
@@ -67,10 +52,19 @@ def check(stop):
 
 
 def run(args, cwd, timeout):
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    if list(args[1:3]) in (["call", "list_agents"], ["usage", "--json"]):
+        for key in (
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ):
+            env.pop(key, None)
     p = subprocess.run(
         [str(x) for x in args],
         cwd=cwd,
-        env=dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8"),
+        env=env,
         capture_output=True,
         encoding="utf8",
         errors="replace",
@@ -82,12 +76,12 @@ def run(args, cwd, timeout):
     return p.stdout.strip()
 
 
-def bridge(method, folder, **kw):
+def bridge(method, folder, *, timeout=90, **kw):
     args = [bridge_path(), "call", method]
     for k, v in kw.items():
         args.extend(["--" + k, str(v)])
     try:
-        data = json.loads(run(args, folder, 90))
+        data = json.loads(run(args, folder, timeout))
     except (ValueError, subprocess.TimeoutExpired, OSError) as e:
         raise ConnectionError("Bridge 调用异常 " + method) from e
     if not data.get("ok"):
@@ -97,14 +91,38 @@ def bridge(method, folder, **kw):
     return data
 
 
+class WaitExpired(TimeoutError):
+    """The remote worker may still be writing."""
+
+
 def answer(q, stop, log):
     tid = q["task"]
 
+    budget = q.get("remaining", 1800)
+    reconcile = budget <= 0
+    deadline = time.monotonic() + (30 if reconcile else budget)
+
+    def expired():
+        raise WaitExpired(f"{tid} 等待超时，远端可能仍在运行。恢复只核对一次原任务")
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            expired()
+        if not reconcile and "expires" in q:
+            seconds = min(seconds, q["expires"] - time.time())
+            if seconds <= 0:
+                expired()
+        return seconds
+
     def read(method, **args):
+        nonlocal last_state
         for attempt in range(6):
             check(stop)
             try:
-                page = bridge(method, q["cwd"], task_id=tid, **args)
+                page = bridge(
+                    method, q["cwd"], task_id=tid, timeout=min(90, remaining()), **args
+                )
                 if (
                     page.get("task_id", tid) != tid
                     or page.get("agent", q["agent"]) != q["agent"]
@@ -112,12 +130,17 @@ def answer(q, stop, log):
                     raise ValueError("任务身份不匹配")
                 return page
             except ConnectionError:
+                last_state = None
+                if reconcile:
+                    raise WaitExpired(f"{tid} 对账连接中断，未重新派单") from None
+                remaining()
                 if attempt == 5:
                     raise
                 log("连接中断，仅重试读取 " + tid)
-                stop.wait(min(60, 5 * 2**attempt))
+                stop.wait(min(remaining(), 60, 5 * 2**attempt))
 
     last = -1000
+    last_state = None
     while True:
         r = read("check_task")
         state = r["status"]
@@ -127,12 +150,15 @@ def answer(q, stop, log):
             q.update(phase="failed", reason=r.get("stop_reason") or state)
 
             raise ValueError(f"{tid} 已终止 {q['reason']}，未重新派单")
-        if time.monotonic() - last >= 120:
+        if reconcile:
+            expired()
+        if time.monotonic() - last >= 120 or state != last_state:
+            last_state = state
             log(
                 f"{q['agent']} · {tid} · {state} · 已用 {r.get('elapsed_sec', 0)} 秒 · 自动续等"
             )
             last = time.monotonic()
-        stop.wait(12)
+        stop.wait(min(remaining(), 12))
     cursor = 0
     chunks = []
     while True:

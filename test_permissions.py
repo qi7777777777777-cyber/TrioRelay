@@ -57,7 +57,7 @@ class Permissions(unittest.TestCase):
                 w.api, "answer", side_effect=lambda q, *_: "ok\n" + q["tag"] + " DONE"
             ),
         ):
-            self.assertEqual(w.execute(self.db, uid, threading.Event()), "通过")
+            self.assertEqual(w.execute(self.db, uid, threading.Event()), "待人工验收")
             a, *rest = [c.kwargs["message"] for c in b.call_args_list]
             self.assertIn("owner/r 分支 perf/ok", a)
             self.assertIn("发布技术回复", a)
@@ -89,7 +89,7 @@ class Permissions(unittest.TestCase):
                 w.execute(self.db, uid, threading.Event())
             flags = iter(["NEXT", "NEXT", "NEXT", "NEXT", "NEXT", "DONE"])
             a.side_effect = lambda q, *_: "ok\n" + q["tag"] + " " + next(flags)
-            self.assertEqual(w.execute(self.db, uid, threading.Event()), "通过")
+            self.assertEqual(w.execute(self.db, uid, threading.Event()), "待人工验收")
             self.assertEqual(b.call_count, 6)
             for idx in (0, 3):
                 msg = b.call_args_list[idx].kwargs["message"]

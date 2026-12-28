@@ -1,6 +1,9 @@
 import os
 import sys
 import threading
+import time
+from pathlib import Path
+from inspector import Evidence, Differences
 import json
 import re
 from html import escape
@@ -28,6 +31,7 @@ from PySide6.QtGui import (
     QShortcut,
 )
 import workflow as w
+import conversation
 
 INK, SOFT, LINE, ACCENT = "#1b2530", "#5a6673", "#dce1e6", "#17645f"
 # 色调: (文字, 底色)
@@ -40,12 +44,17 @@ TONES = {
     "demo": ("#3b5487", "#e4eaf6"),
     "live": ("#8f4300", "#fde7d3"),
 }
-STAGES = [("Codex", "领航实施"), ("Gemini", "独立检查"), ("Claude", "验收")]
+STAGES = [("Codex", "实施任务"), ("Gemini", "独立检查"), ("Claude", "复核结果")]
 AGENTS = {"codex": 0, "antigravity": 1, "claude": 2}
-FINAL = ("通过", "达到上限", "遇阻", "重复意见")
-RESUMABLE = ("已暂停", "需核查", "待运行", "运行中")
+FINAL = ("无进展", "测试失败", "待人工验收", "通过", "达到上限", "遇阻", "重复意见")
+RESUMABLE = ("等待超时", "已暂停", "需核查", "待运行", "运行中")
 STATUS_TONE = {
+    "等待超时": "warn",
+    "无进展": "warn",
+    "测试失败": "bad",
+    "待人工验收": "warn",
     "通过": "ok",
+    "演示完成": "ok",
     "运行中": "run",
     "遇阻": "bad",
     "需核查": "bad",
@@ -53,11 +62,12 @@ STATUS_TONE = {
     "重复意见": "warn",
     "已暂停": "warn",
     "已中断": "warn",
+    "历史待核对": "warn",
 }
 
 STYLE = f"""
 * {{font-family:'Microsoft YaHei UI','Microsoft YaHei','Segoe UI';font-size:10pt;color:{INK}}}
-QWidget#root,QWidget#page,QScrollArea,QScrollArea>QWidget>QWidget {{background:#f5f6f8}}
+QWidget#root,QWidget#page,QScrollArea,QScrollArea>QWidget>QWidget {{background:#ffffff}}
 QLabel {{background:transparent}}
 QToolTip {{background:white;border:1px solid {LINE};padding:4px}}
 QFrame#side {{background:#e9ecef;border:none;border-right:1px solid {LINE}}}
@@ -109,50 +119,60 @@ QScrollBar::add-page,QScrollBar::sub-page {{background:transparent}}
     for k, (fg, bg) in TONES.items()
 )
 
-# ---- 记录解析: 只根据库中已有的回执和事件推导，不补造进度 ----
-SENT = re.compile(r"第 (\d+) 轮 · (codex|antigravity|claude) · (\S+)")
-WAIT = re.compile(
-    r"(codex|antigravity|claude) · \S+ · \w+ · 已用 .* 秒 · 自动续等|连接中断，仅重试读取 .*"
-)
-FAULT = re.compile(
-    r"已停止后续派发|预检或调用失败|Bridge 调用异常|任务身份不匹配|结果分页异常|回复缺少有效进度|派单回执未知|此目录与程序|请选择本地项目|\w+ 未成功，已保留现场|\S+ 已终止 .*未重新派单"
-)
+STYLE += """
+QWidget#root,QWidget#page,QScrollArea,QScrollArea>QWidget>QWidget {background:#ffffff}
+QFrame#panel {border-radius:12px;border:1px solid #dce5ee}
+QLabel#title {font-size:17pt;color:#15283d}
+QLabel#brand {font-size:14pt}
+QLabel#stage {font-size:11pt}
+QLabel#pillar {color:#52627a;font-size:9pt;font-weight:bold}
+QLabel#small {color:#597086}
+QPushButton#primary {background:#2866cc;border-color:#2866cc}
+QPushButton#primary:hover {background:#1e52ad}
+QPushButton#primary:disabled {background:#d2dfe8;border-color:#d2dfe8;color:#536880}
+QTabWidget::pane {background:white;border:1px solid #dbe4ee;border-radius:9px}
+QTabBar::tab {font-weight:bold;color:#61748a;padding:9px 16px;border-bottom:3px solid transparent}
+QTabBar::tab:selected {color:#2866cc;border-bottom:3px solid #2866cc}
+QTabBar::tab:hover {background:#e7f0f4}
+QComboBox {border:1px solid #d9e2ec;background:white;border-radius:5px;padding:6px 8px}
+QComboBox QAbstractItemView {background:white;selection-background-color:#d7f2ee;selection-color:#0d6056}
+QLabel#hint {padding:10px 14px;border-radius:8px}
+"""
 
 
-def read_events(rows, status):
-    """事件表没有类型列。按工作流写入的固定格式还原为 send / wait / report / note。"""
-    out = []
-    step = None
-    for stamp, text in rows:
-        m = SENT.fullmatch(text)
-        if m:
-            step = (int(m[1]) - 1) * 3 + AGENTS[m[2]]
-            kind = "send"
-        elif WAIT.fullmatch(text):
-            kind = "wait"
-        elif (
-            text.startswith(("登记任务临时区", "空间管理 ·", "空间清理未完成"))
-            or step is None
-            or not text.strip()
-            or FAULT.match(text)
-        ):
-            kind = "note"
-        else:
-            kind = "report"
-        out.append(
-            dict(stamp=stamp, kind=kind, step=step, text=text, task=m[3] if m else "")
+def bucket(status, archived=False):
+    if status == "运行中":
+        return 2
+    if status in ("通过", "演示完成") or archived:
+        return 3
+    return 1
+
+
+def read_events(db, uid):
+    # Never assign a source based on the contents of a message.
+    legacy = [
+        dict(stamp=t, text=msg, kind="legacy", step=None, task="")
+        for t, msg in db.execute(
+            "select stamp,detail from events where uid=? order by rowid", (uid,)
         )
-    # 异常停下时，工作流最后写入的是错误原因而非报告
-    if out and status in ("需核查", "已暂停") and out[-1]["kind"] == "report":
-        out[-1]["kind"] = "note"
-    return out
+    ]
+    rows = db.execute(
+        "select stamp,detail,kind,step,task from activity where uid=? order by rowid",
+        (uid,),
+    )
+    return legacy + [
+        dict(stamp=t, text=msg, kind=k, step=i, task=task)
+        for t, msg, k, i, task in rows
+    ]
 
 
 def locate(status, live, sends, entries):
     """返回 (轮次, 本轮完成数, [(色调, 状态文字, 回执)] * 3)。"""
     last = max(sends, default=-1)
     reported = any(e["kind"] == "report" and e["step"] == last for e in entries)
-    at = max(last, 0) if status in FINAL or not reported else last + 1
+    at = max(last, 0)
+    if status == "运行中" and live and reported and last % 3 != 2:
+        at = last + 1
     turn, i = divmod(at, 3)
     if status == "运行中":
         now = (
@@ -162,10 +182,14 @@ def locate(status, live, sends, entries):
         )
     else:
         now = {
+            "无进展": ("warn", "无进展"),
+            "测试失败": ("bad", "测试失败"),
+            "待人工验收": ("warn", "待人工验收"),
             "通过": ("ok", "已通过"),
             "达到上限": ("warn", "仍有修复项"),
             "重复意见": ("warn", "意见重复"),
             "遇阻": ("bad", "遇阻"),
+            "等待超时": ("warn", "等待超时"),
             "需核查": ("bad", "需核查"),
             "已暂停": ("warn", "已暂停"),
         }.get(status, ("idle", "等待启动"))
@@ -179,7 +203,11 @@ def locate(status, live, sends, entries):
             else ("idle", "未执行" if status in FINAL else "等待")
         )
         cells.append((tone, text, sends.get(turn * 3 + k) or ""))
-    return turn + 1, i + (status in ("通过", "达到上限", "重复意见")), cells
+    completed = sum(
+        any(e["kind"] == "report" and e["step"] == turn * 3 + k for e in entries)
+        for k in range(3)
+    )
+    return turn + 1, completed, cells
 
 
 def headline(goal):
@@ -241,127 +269,6 @@ class Elided(QLabel):
             self.fit()
 
 
-class ModeCard(QPushButton):
-    def __init__(self, name, note, live):
-        super().__init__()
-        self.setObjectName("mode")
-        self.setProperty("live", live)
-        self.setCheckable(True)
-        self.setAccessibleName(name)
-        self.setAccessibleDescription(note)
-        box = QVBoxLayout(self)
-        box.setContentsMargins(14, 12, 14, 12)
-        box.setSpacing(5)
-        self.name = name
-        self.head = label("○  " + name, "head")
-        box.addWidget(self.head)
-        box.addWidget(label(note, "small"))
-        for x in self.findChildren(QLabel):
-            x.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.toggled.connect(
-            lambda on: self.head.setText(("●  " if on else "○  ") + self.name)
-        )
-
-    def sizeHint(self):
-        return self.layout().sizeHint()
-
-    def minimumSizeHint(self):
-        return self.layout().minimumSize()
-
-
-class ModePicker(QWidget):
-    """两张并列卡片，接口与原下拉框一致 (0 模拟, 1 实派)。"""
-
-    currentIndexChanged = Signal(int)
-
-    def __init__(self):
-        super().__init__()
-        box = QHBoxLayout(self)
-        box.setContentsMargins(0, 0, 0, 0)
-        box.setSpacing(12)
-        self.group = QButtonGroup(self)
-        for i, (name, note) in enumerate(
-            [
-                ("本机模拟", "不调用模型，不消耗额度\n仅演示三阶段流程"),
-                ("实际派单", "真实发送给三方模型\n可修改项目并消耗额度"),
-            ]
-        ):
-            card = ModeCard(name, note, bool(i))
-            self.group.addButton(card, i)
-            box.addWidget(card, 1)
-        self.group.button(0).setChecked(True)
-        self.group.idToggled.connect(
-            lambda i, on: on and self.currentIndexChanged.emit(i)
-        )
-
-    def currentIndex(self):
-        return self.group.checkedId()
-
-    def setCurrentIndex(self, i):
-        self.group.button(i).setChecked(True)
-
-    def currentText(self):
-        return self.group.checkedButton().name
-
-
-class TaskDelegate(QStyledItemDelegate):
-    def sizeHint(self, option, index):
-        return QSize(120, 64)
-
-    def paint(self, p, option, index):
-        d = index.data(Qt.UserRole + 1)
-        r = option.rect.adjusted(8, 2, -8, -2)
-        p.save()
-        p.setRenderHint(QPainter.Antialiasing)
-        chosen = bool(option.state & QStyle.State_Selected)
-        if chosen or option.state & QStyle.State_MouseOver:
-            p.setPen(QPen(QColor("#c3cad1" if chosen else "#e0e4e8")))
-            p.setBrush(QColor("white" if chosen else "#f1f3f5"))
-            p.drawRoundedRect(r.adjusted(0, 0, -1, -1), 6, 6)
-        r = r.adjusted(11, 8, -11, -8)
-        half = r.height() // 2
-        top = QRect(r.left(), r.top(), r.width(), half)
-        low = QRect(r.left(), r.top() + half, r.width(), half)
-        f = QFont(option.font)
-        f.setBold(chosen)
-        p.setFont(f)
-        p.setPen(QColor(INK))
-        p.drawText(
-            top,
-            Qt.AlignVCenter | Qt.TextSingleLine,
-            p.fontMetrics().elidedText(d["title"], Qt.ElideRight, top.width()),
-        )
-        f = QFont(option.font)
-        f.setPointSizeF(8.5)
-        p.setFont(f)
-        m = p.fontMetrics()
-        # 右侧: 模拟 / 实派
-        fg, bg = TONES["demo" if d["demo"] else "live"]
-        kind = "模拟" if d["demo"] else "实派"
-        tag = QRect(0, 0, m.horizontalAdvance(kind) + 12, m.height() + 2)
-        tag.moveCenter(low.center())
-        tag.moveRight(low.right())
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(bg))
-        p.drawRoundedRect(tag, 3, 3)
-        p.setPen(QColor(fg))
-        p.drawText(tag, Qt.AlignCenter, kind)
-        # 左侧: 状态与最近时间
-        color = QColor(TONES[STATUS_TONE.get(d["status"], "idle")][0])
-        p.setPen(Qt.NoPen)
-        p.setBrush(color)
-        p.drawEllipse(low.left(), low.center().y() - 2, 6, 6)
-        x = low.left() + 12
-        p.setPen(color)
-        p.drawText(QRect(x, low.top(), low.width(), half), Qt.AlignVCenter, d["status"])
-        x += m.horizontalAdvance(d["status"]) + 8
-        room = tag.left() - 6 - x
-        if m.horizontalAdvance(d["time"]) <= room:
-            p.setPen(QColor(SOFT))
-            p.drawText(QRect(x, low.top(), room, half), Qt.AlignVCenter, d["time"])
-        p.restore()
-
-
 def app_icon():
     icon = QIcon()
     for n in (16, 32, 64):
@@ -413,38 +320,62 @@ class Studio(QWidget):
         self.setWindowTitle("TrioRelay · 三模型协作")
         self.setWindowIcon(app_icon())
         self.setMinimumSize(720, 460)
-        self.resize(1120, 760)
+        self.resize(1190, 800)
         self.db = w.connect()
         self.active = None
         self.selected = None
         self.status = ""
         self.listed = self.shown = None
         self.entries = []
-        self.setStyleSheet(STYLE)
+        self.expiry = None
+        self.archived = set()
+        self.tick = QTimer(self)
+        self.tick.timeout.connect(self.update_clock)
+        self.tick.start(1000)
+        self.setStyleSheet(STYLE + conversation.STYLE)
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        root.addWidget(self.build_side())
-        main = QVBoxLayout()
-        main.setSpacing(0)
-        root.addLayout(main, 1)
-        main.addWidget(self.build_bar())
+        self.setWindowFlag(Qt.FramelessWindowHint)
+        side = conversation.sidebar(self)
+        bar = self.build_bar()
         self.pages = QStackedWidget()
-        main.addWidget(self.pages, 1)
-        self.pages.addWidget(self.build_new())
+        self.pages.addWidget(QWidget())
+        self.settings_dialog = QDialog(self)
+        self.settings_dialog.setWindowTitle("协作设置")
+        self.settings_dialog.resize(580, 610)
+        layout = QVBoxLayout(self.settings_dialog)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.build_new())
         self.pages.addWidget(self.build_detail())
+        blank = QWidget()
+        center = QVBoxLayout(blank)
+        center.addStretch()
+        center.addWidget(label("暂时没有匹配的任务", "title"), 0, Qt.AlignCenter)
+        center.addWidget(
+            label("尝试切换分类，或清除搜索条件。", "small"), 0, Qt.AlignCenter
+        )
+        center.addSpacing(12)
+        center.addWidget(
+            self.button("返回全部任务", self.reset_search, "primary"), 0, Qt.AlignCenter
+        )
+        center.addStretch()
+        self.pages.addWidget(blank)
+        self.shell = conversation.Shell(self, side, bar)
+        root.addWidget(self.shell)
         self.items.currentItemChanged.connect(self.open_item)
         self.items.itemClicked.connect(self.open_item)
-        self.mode.currentIndexChanged.connect(self.controls)
-        self.goal.textChanged.connect(self.count)
+        self.goal = self.shell.input
         self.changed.connect(self.refresh)
         self.finished.connect(self.done)
-        QShortcut(QKeySequence.New, self, self.show_new)
+        QShortcut(QKeySequence.New, self, self.shell.live.open)
         QShortcut(QKeySequence.Refresh, self, self.refresh)
-        self.set_state("空闲", "idle")
-        self.count()
+        self.set_state("本机就绪", "idle")
         self.refresh()
         self.pages.setCurrentIndex(1 if self.selected else 0)
+        if self.selected and self.items.currentItem():
+            self.items.currentItem().setSelected(True)
+        self.update_clock()
         self.controls()
 
     # ---- 界面搭建 ----
@@ -455,57 +386,10 @@ class Studio(QWidget):
         b.clicked.connect(lambda *_: fn())
         return b
 
-    def build_side(self):
-        self.side = QFrame()
-        self.side.setObjectName("side")
-        box = QVBoxLayout(self.side)
-        box.setContentsMargins(0, 16, 0, 14)
-        box.setSpacing(10)
-        top = QVBoxLayout()
-        top.setContentsMargins(16, 0, 16, 0)
-        top.setSpacing(12)
-        box.addLayout(top)
-        brand = QHBoxLayout()
-        brand.setSpacing(9)
-        top.addLayout(brand)
-        mark = QLabel()
-        mark.setPixmap(app_icon().pixmap(26, 26))
-        brand.addWidget(mark)
-        brand.addWidget(label("TrioRelay", "brand"))
-        brand.addWidget(label("0.1", "small"))
-        brand.addStretch()
-        self.add = self.button("＋  新建任务", self.show_new, tip="Ctrl+N")
-        top.addWidget(self.add)
-        top.addWidget(
-            self.button(
-                "空间管理", self.show_storage, tip="扫描、预览及清理已登记的任务文件"
-            )
-        )
-        head = QHBoxLayout()
-        top.addLayout(head)
-        self.total = label("任务历史", "head")
-        head.addWidget(self.total)
-        head.addStretch()
-        head.addWidget(self.button("刷新", self.refresh, "quiet", "F5"))
-        self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索目标或状态")
-        self.search.setClearButtonEnabled(True)
-        self.search.textChanged.connect(self.filter)
-        top.addWidget(self.search)
-        self.items = QListWidget()
-        self.items.setItemDelegate(TaskDelegate(self.items))
-        self.items.setMouseTracking(True)
-        self.items.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.items.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
-        self.items.setAccessibleName("任务历史")
-        self.empty = label("", "small", True)
-        self.empty.setContentsMargins(16, 4, 16, 0)
-        box.addWidget(self.empty)
-        box.addWidget(self.items, 1)
-        foot = label("记录仅保存在本机。请勿输入敏感内容。", "small", True)
-        foot.setContentsMargins(16, 0, 16, 0)
-        box.addWidget(foot)
-        return self.side
+    def setup_tools(self):
+        from setup_ui import ToolsDialog
+
+        ToolsDialog(self).exec()
 
     def show_storage(self):
         from space_ui import SpaceDialog
@@ -521,9 +405,13 @@ class Studio(QWidget):
         box = QHBoxLayout(bar)
         box.setContentsMargins(24, 0, 16, 0)
         box.setSpacing(8)
+        self.location = label("新建任务", "head")
+        box.addWidget(self.location)
+        box.addSpacing(12)
         self.state = Elided("state")
         box.addWidget(self.state, 1)
         self.jump = self.button("查看当前任务", self.show_active)
+        box.addWidget(self.button("刷新", self.refresh, "quiet", "刷新收件箱  F5"))
         box.addWidget(self.jump)
         self.pause = self.button(
             "暂停派发", self.halt, tip="停止后续派发。已发出的任务不会被撤回"
@@ -564,23 +452,13 @@ class Studio(QWidget):
         box = QVBoxLayout(form)
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(8)
-        box.addWidget(label("新建任务", "title"))
-        box.addWidget(
-            label(
-                "每轮依次由 Codex 实施、Gemini 检查、Claude 验收。验收通过即结束，否则带着意见进入下一轮。",
-                "small",
-                True,
-            )
-        )
+        box.addWidget(label("协作设置", "title"))
         self.busy = label(
             "当前有任务在运行。待它结束或暂停后，才能新建任务。", "hint", True
         )
         set_tone(self.busy, "warn")
         box.addWidget(self.busy)
         box.addSpacing(8)
-        box.addWidget(label("运行方式", "head"))
-        self.mode = ModePicker()
-        box.addWidget(self.mode)
         self.project = QWidget()
         inner = QVBoxLayout(self.project)
         inner.setContentsMargins(0, 8, 0, 0)
@@ -595,9 +473,46 @@ class Studio(QWidget):
         line.addWidget(self.pick)
         inner.addWidget(
             label(
-                "只选择可分享的独立项目。请先配置 TRIORELAY_BRIDGE，详见 README。",
+                "只选择可分享的独立项目。首次派单请先打开左侧「工具检测」。",
                 "small",
                 True,
+            )
+        )
+        self.verify = QCheckBox("启用本机测试验收")
+        inner.addWidget(self.verify)
+        inner.addWidget(
+            label("每轮运行 Python unittest，只适用于可信 Git 项目。", "small", True)
+        )
+        self.track = QCheckBox("记录代码变化")
+        self.auto_team = QCheckBox("AI 自动组队 · 讨论分工并选出主管")
+        inner.addWidget(self.auto_team)
+        inner.addWidget(self.track)
+        inner.addWidget(
+            label("保存本地源码快照和差异，可能包含未提交的内容。", "small", True)
+        )
+        self.use_ledger = QCheckBox("登记到外部协作台账 · 需自动组队和本机测试")
+        inner.addWidget(self.use_ledger)
+        book = QWidget()
+        row = QHBoxLayout(book)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.brief_path = QLineEdit()
+        self.brief_path.setPlaceholderText("仅选择可信协作目录下的 briefs/*.md")
+        row.addWidget(self.brief_path, 1)
+        row.addWidget(self.button("选择任务书", self.choose_brief))
+        inner.addWidget(book)
+        book.hide()
+        self.use_ledger.toggled.connect(book.setVisible)
+        self.extra = QPushButton("＋  可选 GitHub 授权")
+        self.extra.setCheckable(True)
+        inner.addWidget(self.extra)
+        options = QWidget()
+        inner.addWidget(options)
+        inner = QVBoxLayout(options)
+        options.hide()
+        self.extra.toggled.connect(options.setVisible)
+        self.extra.toggled.connect(
+            lambda on: self.extra.setText(
+                "收起 GitHub 授权" if on else "＋  可选 GitHub 授权"
             )
         )
         box.addWidget(self.project)
@@ -623,16 +538,11 @@ class Studio(QWidget):
             field.setPlaceholderText("owner/repo#123")
             row.addWidget(field)
             inner.addLayout(row)
-        line.addWidget(label("任务目标", "head"))
-        line.addStretch()
-        self.counter = label("", "small")
-        line.addWidget(self.counter)
-        self.goal = QPlainTextEdit()
-        self.goal.setMinimumHeight(130)
-        self.goal.setMaximumHeight(240)
-        self.goal.setTabChangesFocus(True)
-        box.addWidget(self.goal, 1)
-        box.addSpacing(8)
+        self.extra.toggled.connect(
+            lambda on: (
+                None if on else (self.push_targets.clear(), self.reply_targets.clear())
+            )
+        )
         box.addWidget(label("最多轮数", "head"))
         line = QHBoxLayout()
         line.setSpacing(6)
@@ -660,8 +570,7 @@ class Studio(QWidget):
         line.setSpacing(16)
         self.notice = label("", "small", True)
         line.addWidget(self.notice, 1)
-        self.new = self.button("新建并启动", self.start, "primary")
-        line.addWidget(self.new)
+        line.addWidget(self.button("完成", self.settings_dialog.accept, "primary"))
         outer.addWidget(foot)
         return page
 
@@ -682,6 +591,8 @@ class Studio(QWidget):
         self.code.setTextInteractionFlags(Qt.TextSelectableByMouse)
         line.addWidget(self.code)
         line.addStretch()
+        self.archive = self.button("归档", self.toggle_archive, "quiet")
+        line.addWidget(self.archive)
         self.resume = self.button("恢复选中任务", self.restore, "primary")
         line.addWidget(self.resume)
         self.title = Elided("title")
@@ -692,20 +603,25 @@ class Studio(QWidget):
         panel = QFrame()
         panel.setObjectName("panel")
         inner = QVBoxLayout(panel)
-        inner.setContentsMargins(18, 14, 18, 16)
+        inner.setContentsMargins(16, 12, 16, 12)
         inner.setSpacing(12)
         line = QHBoxLayout()
         inner.addLayout(line)
-        self.turn = label("", "head")
+        self.turn = label("", "head", True)
         line.addWidget(self.turn)
         line.addStretch()
-        self.ratio = label("", "small")
+        self.clock = label("", "pillar", True)
+        line.addWidget(self.clock)
+        line.addStretch()
+        self.ratio = label("", "small", True)
         line.addWidget(self.ratio)
         line = QHBoxLayout()
         line.setSpacing(10)
         inner.addLayout(line)
         self.cells = []
-        for i, (who, what) in enumerate(STAGES):
+        self.stage_names = []
+        self.stages = STAGES
+        for i, (who, what) in enumerate(STAGES + [("本机", "运行测试")]):
             cell = QVBoxLayout()
             cell.setSpacing(4)
             line.addLayout(cell, 1)
@@ -714,18 +630,21 @@ class Studio(QWidget):
             mark.setFixedHeight(4)
             cell.addWidget(mark)
             cell.addSpacing(4)
-            cell.addWidget(label(who, "stage"))
-            cell.addWidget(label(f"{i + 1}. {what}", "small"))
+            self.stage_names.append(label(who, "stage"))
+            cell.addWidget(self.stage_names[-1])
+            cell.addWidget(label(f"{i + 1:02}  {what}", "small"))
             state = label("", "stageState")
             cell.addWidget(state)
             task = Elided("small", Qt.ElideMiddle)
-            cell.addWidget(task)
+            task.hide()
             self.cells.append((mark, state, task))
         box.addWidget(panel)
-        self.facts = QGridLayout()
+        self.facts_panel = QWidget()
+        self.facts = QGridLayout(self.facts_panel)
+        self.facts.setContentsMargins(0, 0, 0, 0)
         self.facts.setHorizontalSpacing(16)
         self.facts.setVerticalSpacing(2)
-        box.addLayout(self.facts)
+        box.addWidget(self.facts_panel)
         self.values = []
         for i, name in enumerate(("首次派发", "最近更新", "项目目录")):
             self.facts.addWidget(label(name, "small"), 0, i)
@@ -733,6 +652,13 @@ class Studio(QWidget):
             self.facts.addWidget(v, 1, i)
             self.facts.setColumnStretch(i, (1, 1, 2)[i])
             self.values.append(v)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(False)
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setMinimumHeight(250)
+        self.tabs.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self.evidence = Evidence()
+        self.diff = Differences()
         # 阅读日志
         panel = QFrame()
         panel.setObjectName("panel")
@@ -742,7 +668,7 @@ class Studio(QWidget):
         line = QHBoxLayout()
         line.setSpacing(4)
         inner.addLayout(line)
-        line.addWidget(label("阅读日志", "head"))
+        line.addWidget(label("任务时间线", "head"))
         line.addStretch()
         self.view = QButtonGroup(self)
         for i, (name, tip) in enumerate(
@@ -757,19 +683,24 @@ class Studio(QWidget):
         line.addWidget(self.copy)
         self.log = QTextBrowser()
         self.log.setOpenLinks(False)
-        self.log.setMinimumHeight(190)
+        self.log.setMinimumHeight(120)
         self.log.setAccessibleName("阅读日志")
         self.follow = True
         bar = self.log.verticalScrollBar()
         bar.actionTriggered.connect(self.scrolled_log)
         bar.rangeChanged.connect(self.stick)
         inner.addWidget(self.log, 1)
-        box.addWidget(panel, 1)
+        self.tabs.addTab(panel, "运行记录")
+        self.tabs.addTab(self.evidence, "验收证据")
+        self.tabs.addTab(self.diff, "代码差异")
+        box.addWidget(self.tabs, 1)
         return self.scrolled(body)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        self.side.setFixedWidth(212 if self.width() < 920 else 272)
+        self.code.setVisible(self.width() >= 920)
+        self.facts_panel.setVisible(self.height() >= 670)
+        self.shell.arrange()
 
     # ---- 导航与状态 ----
     def set_state(self, text, tone):
@@ -778,14 +709,16 @@ class Studio(QWidget):
 
     def show_new(self):
         self.pages.setCurrentIndex(0)
+        if not self.active:
+            self.set_state("本机就绪", "idle")
         self.items.clearSelection()
         self.controls()
-        if self.goal.isEnabled():
-            self.goal.setFocus()
+        self.shell.back()
 
     def show_active(self):
-        self.selected = self.active
+        self.groups.button(0).setChecked(True)
         self.search.clear()
+        self.selected = self.active
         self.listed = None
         self.pages.setCurrentIndex(1)
         self.refresh()
@@ -795,11 +728,12 @@ class Studio(QWidget):
             self.pages.setCurrentIndex(1)
             item.setSelected(True)
             self.select(item)
+            self.shell.back()
 
-    def count(self):
-        n = len(self.goal.toPlainText().strip())
-        self.counter.setText(f"{n} / 5000")
-        self.counter.setStyleSheet(f"color:{TONES['bad'][0]}" if n > 5000 else "")
+    def choose_brief(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择标准级协作任务书", "", "Markdown (*.md)")
+        if path:
+            self.brief_path.setText(path)
 
     def choose(self):
         p = QFileDialog.getExistingDirectory(self, "选择可共享的项目")
@@ -807,56 +741,77 @@ class Studio(QWidget):
             self.folder.setText(p)
 
     def controls(self):
+        self.location.setText(
+            ("新建任务", "任务详情", "任务收件箱")[self.pages.currentIndex()]
+        )
         idle = self.active is None
-        real = self.mode.currentIndex() == 1
-        for x in (self.mode, self.limit, self.less, self.more, self.new, self.goal):
+        for x in (self.limit, self.less, self.more):
             x.setEnabled(idle)
-        for x in (self.folder, self.pick):
-            x.setEnabled(idle and real)
-        self.project.setVisible(real)
+        for x in (self.folder, self.pick, self.verify, self.track, self.auto_team, self.extra,
+                  self.use_ledger, self.brief_path):
+            x.setEnabled(idle)
+        self.setup_button.setEnabled(idle)
         self.busy.setVisible(not idle)
-        self.goal.setPlaceholderText(
-            "写清目标、允许修改的范围和验收条件。"
-            if real
-            else "可留空，将使用“本机演示 · 空列表边界检查”。模拟只走流程，不会执行这里的内容。"
-        )
-        self.notice.setText(
-            "点击后会先请你确认。确认前不会发送任何内容。"
-            if real
-            else "只在本机演示，不会调用任何模型。"
-        )
-        self.new.setText("新建并启动实派…" if real else "新建并启动模拟")
+        self.notice.setText("设置完成后回到对话。发送前仍会请你确认。")
         self.pause.setVisible(not idle)
         self.pause.setEnabled(not idle and not self.stop.is_set())
         self.jump.setVisible(
             not idle
             and (self.pages.currentIndex() == 0 or self.selected != self.active)
         )
+        self.archive.setVisible(self.can_archive())
+        self.archive.setText("移回待处理" if self.selected in self.archived else "归档")
         can = self.selected is not None and self.status in RESUMABLE
+        self.resume.setText(
+            "核对原任务并续作" if self.status == "等待超时" else "恢复选中任务"
+        )
         self.resume.setEnabled(idle and can)
         self.resume.setVisible(can and self.selected != self.active)
         self.resume.setToolTip("" if idle else "当前有任务在运行，请等待结束或先暂停")
+
+        self.shell.sync()
 
     def visible_status(self, uid, status):
         # 单窗口运行。库里是“运行中”但本窗口没有在跑，说明上次意外退出
         return "已中断" if status == "运行中" and uid != self.active else status
 
     def refresh(self):
-        times = dict(self.db.execute("select uid,max(stamp) from events group by uid"))
+        times = dict(
+            self.db.execute(
+                "select uid,max(stamp) from (select uid,stamp from events union all select uid,stamp from activity) group by uid"
+            )
+        )
+        self.archived = {uid for (uid,) in self.db.execute("select uid from archived")}
+        evidenced = {
+            key
+            for (key,) in self.db.execute(
+                "select distinct uid from checks where result is not null"
+            )
+        }
         rows = []
         for uid, raw, status in self.db.execute(
             "select uid,initial,status from jobs order by rowid desc"
         ):
             j = json.loads(raw)
+            if j["demo"]:
+                continue
             rows.append(
                 (
                     uid,
                     headline(j["goal"]),
                     j["demo"],
-                    self.visible_status(uid, status),
+                    "历史待核对"
+                    if status == "通过" and not j["demo"] and uid not in evidenced
+                    else self.visible_status(uid, status),
                     (times.get(uid) or "")[5:16],
                 )
             )
+        rows.sort(key=lambda r: bucket(r[3], r[0] in self.archived))
+        counts = [len(rows), 0, 0, 0]
+        for r in rows:
+            counts[bucket(r[3], r[0] in self.archived)] += 1
+        for i, title in enumerate(("全部任务", "待处理", "运行中", "已归档")):
+            self.groups.button(i).setText(f"{title}     {counts[i]}")
         if rows != self.listed:
             self.listed = rows
             bar = self.items.verticalScrollBar()
@@ -866,6 +821,8 @@ class Studio(QWidget):
             index = 0
             for i, (uid, title, demo, status, time) in enumerate(rows):
                 kind = "模拟" if demo else "实派"
+                if demo and status == "通过":
+                    status = "演示完成"
                 item = QListWidgetItem(
                     f"{title}\n{kind}   ·   {status}   ·   {uid[:6]}"
                 )
@@ -884,23 +841,75 @@ class Studio(QWidget):
             self.filter()
             if self.pages.currentIndex() == 0:
                 self.items.clearSelection()
-        self.total.setText(f"任务历史  {len(rows)}" if rows else "任务历史")
-        self.select(self.items.currentItem())
+        item = self.items.currentItem()
+        if item and not item.isHidden():
+            self.select(item)
+        else:
+            self.controls()
+
+    def reset_search(self):
+        self.groups.button(0).setChecked(True)
+        self.search.clear()
+        self.filter()
+
+    def can_archive(self):
+        return self.status in FINAL and (
+            self.status != "通过"
+            or (not self.job["demo"] and not self.evidence.records)
+        )
+
+    def toggle_archive(self):
+        if not self.can_archive():
+            return
+        with self.db:
+            if self.selected in self.archived:
+                self.db.execute("delete from archived where uid=?", (self.selected,))
+            else:
+                self.db.execute(
+                    "insert or ignore into archived values(?)", (self.selected,)
+                )
+        self.listed = None
+        self.refresh()
 
     def filter(self, *_):
         key = self.search.text().strip().lower()
+        group = self.groups.checkedId()
+        first = None
         hits = 0
         for i in range(self.items.count()):
             item = self.items.item(i)
-            hide = key not in item.text().lower()
+            row = item.data(Qt.UserRole + 1)
+            hide = key not in (item.text() + " " + item.data(Qt.UserRole)).lower() or (
+                group > 0
+                and group
+                != bucket(row["status"], item.data(Qt.UserRole) in self.archived)
+            )
+            if not hide and first is None:
+                first = item
             item.setHidden(hide)
             hits += not hide
         self.empty.setText(
             "没有匹配的任务。"
             if self.items.count()
-            else "还没有任务。可先运行一次模拟，了解流程。"
+            else "在聊天里说「按方案执行」即可发起任务。"
         )
         self.empty.setVisible(not hits)
+        self.reset.setVisible(not hits and bool(self.items.count()))
+        current = self.items.currentItem()
+        if not hits:
+            self.items.setCurrentRow(-1)
+            self.selected = None
+            self.status = ""
+            self.pages.setCurrentIndex(2 if self.items.count() else 0)
+            self.controls()
+        elif not current or current.isHidden():
+            self.items.setCurrentItem(first)
+        elif (
+            self.pages.currentIndex() == 2
+            or self.sender() == self.groups
+            or self.sender() == self.search
+        ):
+            self.open_item(current)
 
     def select(self, item):
         if item:
@@ -909,16 +918,39 @@ class Studio(QWidget):
                 "select initial,status from jobs where uid=?", (self.selected,)
             ).fetchone()
             self.job = json.loads(raw)
-            rows = self.db.execute(
-                "select stamp,detail from events where uid=? order by rowid",
-                (self.selected,),
+            self.stages = STAGES
+            if self.job.get("auto_team"):
+                plan = self.job.get("team_plan", {})
+                self.stages = [(w.team.NAMES.get(plan.get(k), "待定") + (" · 主管" if plan and k == "lead" else ""), STAGES[i][1])
+                               for i,k in enumerate(("implement","review","lead"))]
+            for widget, (name, _) in zip(self.stage_names, self.stages):
+                widget.setText(name)
+            self.entries = read_events(self.db, self.selected)
+            self.evidence.load(
+                self.db, self.job, self.visible_status(self.selected, self.status)
             )
-            self.entries = read_events(rows, self.status)
+            self.diff.load(self.db, self.job)
+            if self.tabs.property("uid") != self.selected:
+                self.tabs.setProperty("uid", self.selected)
+                self.tabs.setCurrentIndex(
+                    1 if self.status in ("测试失败", "待人工验收", "无进展") else 0
+                )
             self.describe()
             self.show_log()
         self.controls()
 
     # ---- 任务详情 ----
+    def update_clock(self):
+        if not self.expiry or self.selected != self.active or self.status != "运行中":
+            self.clock.clear()
+            return
+        remaining = max(0, int(self.expiry - time.time()))
+        self.clock.setText(
+            f"等待剩余 {remaining // 60:02}:{remaining % 60:02}"
+            if remaining
+            else "等待到期"
+        )
+
     def describe(self):
         j = self.job
         live = self.selected == self.active
@@ -930,17 +962,73 @@ class Studio(QWidget):
         self.kind.setText("本机模拟" if j["demo"] else "实际派单")
         set_tone(self.kind, "demo" if j["demo"] else "live")
         tone = STATUS_TONE.get(shown, "idle")
-        self.badge.setText(shown)
+        self.badge.setText("演示完成" if shown == "通过" and j["demo"] else shown)
+        latest = self.db.execute(
+            "select expires,raw is null from sends join receipts using(rid) where uid=? order by step desc limit 1",
+            (self.selected,),
+        ).fetchone()
+        discussing = j.get("auto_team") and not j.get("team_plan")
+        if discussing:
+            latest = self.db.execute(
+                "select expires,raw is null from council join receipts using(rid) where uid=? order by seq desc limit 1",
+                (self.selected,),
+            ).fetchone()
+        self.expiry = latest[0] if latest and latest[1] else None
+        self.update_clock()
         set_tone(self.badge, tone)
         self.code.setText("编号 " + self.selected[:8])
         self.title.setText(headline(j["goal"]))
+        if not self.active:
+            self.set_state("当前没有任务在执行", "idle")
         self.turn.setText(f"第 {turn} 轮，最多 {j['limit']} 轮")
-        self.ratio.setText(f"本轮已完成 {finished} / 3 个阶段")
-        for (mark, state, task), (t, text, rid) in zip(self.cells, cells):
+        self.ratio.setText(f"本轮报告  {finished} / 3")
+        if discussing:
+            count = self.db.execute("select count(*) from council join receipts using(rid) where uid=? and raw is not null",(self.selected,)).fetchone()[0]
+            self.turn.setText("讨论分工")
+            self.ratio.setText(f"组队回复  {count} / 4")
+            cells = [("idle","待定","") for _ in range(3)]
+        if (
+            live
+            and self.status == "运行中"
+            and self.entries
+            and self.entries[-1]["kind"] == "testing"
+        ):
+            cells[-1] = ("run", "本机测试中", cells[-1][2])
+        local = ("idle", "未开启", "")
+        if j["demo"]:
+            local = ("idle", "仅演示", "")
+        elif j.get("pinned"):
+            local = ("idle", "等待" if live else "无证据", "")
+            step = (turn - 1) * 3 + 2
+            if step in self.evidence.records:
+                local = self.evidence.verdict(step)
+                if live and self.entries and self.entries[-1]["kind"] == "testing":
+                    local = ("run", "测试中", "")
+        if live and self.entries and self.entries[-1]["kind"] == "wait":
+            update = self.entries[-1]
+            index = update["step"] % 3
+            if " · queued · " in update["text"]:
+                cells[index] = ("run", "排队中", cells[index][2])
+            elif update["text"].startswith("连接中断"):
+                cells[index] = ("warn", "连接中断", cells[index][2])
+        display = cells.copy()
+        if finished == 3 and self.status != "遇阻":
+            display[2] = ("ok", "已回复", cells[2][2])
+        display.append(local)
+        for (mark, state, task), (t, text, rid) in zip(self.cells, display):
             set_tone(mark, t)
             state.setText(text)
             set_tone(state, t)
-            task.setText(rid or "尚无回执")
+            state.setToolTip(tip(rid) if rid else "")
+        if shown == "通过" and j["demo"]:
+            self.cells[2][1].setText("演示完成")
+        if shown == "通过" and not j["demo"] and local[0] != "ok":
+            self.cells[2][1].setText("历史记录")
+            set_tone(self.cells[2][1], "warn")
+            set_tone(self.cells[2][0], "warn")
+            self.badge.setText("历史结果待核对")
+            tone = "warn"
+            set_tone(self.badge, tone)
         self.hint.setText(self.advice(shown, cells))
         set_tone(self.hint, tone)
         stamps = [e["stamp"] for e in self.entries]
@@ -952,12 +1040,16 @@ class Studio(QWidget):
                     "尚未派发",
                 ),
                 stamps[-1][5:16] if stamps else "暂无记录",
-                j["folder"] or "模拟无需项目",
+                Path(j["folder"]).name if j["folder"] else "模拟无需项目",
             ),
         ):
             x.setText(text)
+        self.values[2].setToolTip(tip(j["folder"]))
 
     def advice(self, shown, cells):
+        STAGES = self.stages
+        if shown == "运行中" and self.job.get("auto_team") and not self.job.get("team_plan"):
+            return "AI 正在讨论分工，详情见运行记录。"
         demo = self.job["demo"]
         if shown == "需核查":
             why = next(
@@ -969,10 +1061,16 @@ class Studio(QWidget):
                 "未记录原因",
             )
             return "流程因异常停下：" + why[:160] + ("…" if len(why) > 160 else "")
+        if shown == "运行中" and cells[-1][1] == "本机测试中":
+            return "模型复核已结束，正在临时副本验证测试结果。"
         if shown == "运行中":
             if demo:
                 return "正在演示流程，不会调用任何模型。"
+            if any(c[1] == "连接中断" for c in cells):
+                return "连接中断，正在尝试读取原任务，不会重复派单。"
             i = next((i for i, c in enumerate(cells) if c[0] == "run"), 0)
+            if cells[i][1] == "排队中":
+                return f"{STAGES[i][0]} 已收到任务，正在排队。"
             return (
                 f"{STAGES[i][0]} 正在{STAGES[i][1]}。收到报告后自动进入下一步。"
                 if cells[i][1] == "进行中"
@@ -981,7 +1079,16 @@ class Studio(QWidget):
         return {
             "通过": "模拟流程已走完，未调用任何模型。"
             if demo
-            else "Claude 已验收通过，流程结束。",
+            else (
+                "复核和本机测试均已通过。可查看当时的测试证据。"
+                if self.evidence.records
+                and self.evidence.verdict(max(self.evidence.records))[0] == "ok"
+                else "历史状态为通过，当前没有可确认的本机通过证据。"
+            ),
+            "等待超时": "远端可能仍在运行。恢复只查询一次状态，已完成则读取结果并继续流程。",
+            "无进展": "连续两轮代码和测试结果不变，已停止派单。",
+            "测试失败": "模型报告完成，但本机测试失败。请检查测试后新建任务。",
+            "待人工验收": "缺少有效的本机通过证据，请查看记录并手动核验。",
             "达到上限": "轮数已用完，验收仍有修复项。请先阅读最后一份报告，再决定是否新建任务。",
             "重复意见": "验收给出了与之前相同的意见。为避免空转，流程已停止。",
             "遇阻": "有一方报告需要你来决定或授权。请阅读最后一份报告。",
@@ -1014,11 +1121,16 @@ class Studio(QWidget):
         ]
 
     def heading(self, e):
+        STAGES = self.stages
         if e["kind"] == "send":
             return f"第 {e['step'] // 3 + 1} 轮  {'模拟派发给' if self.job['demo'] else '已派发给'} {STAGES[e['step'] % 3][0]}"
         if e["kind"] == "report":
             return f"{STAGES[e['step'] % 3][0]}  {STAGES[e['step'] % 3][1]}{'（模拟）' if self.job['demo'] else '报告'}"
-        return "等待中" if e["kind"] == "wait" else "流程提示"
+        return {
+            "wait": "等待中",
+            "legacy": "历史记录 · 来源未标注",
+            "testing": "本机验收",
+        }.get(e["kind"], "流程提示")
 
     def show_log(self):
         rows = self.visible_entries()
@@ -1072,6 +1184,8 @@ class Studio(QWidget):
             self.log.verticalScrollBar().setValue(end)
 
     def copy_log(self):
+        if not self.selected or self.pages.currentIndex() != 1:
+            return
         parts = ["任务目标\n" + self.job["goal"]] if self.view.checkedId() == 0 else []
         parts += [
             f"{e['stamp']}  {self.heading(e)}\n{self.content(e)}"
@@ -1082,49 +1196,139 @@ class Studio(QWidget):
         QTimer.singleShot(1500, self, lambda: self.copy.setText("复制"))
 
     # ---- 运行控制 ----
-    def confirm(self, folder, limit, grants=None):
+    def confirm(self, folder, limit, grants=None, verify=False, track=False, auto_team=False,
+                ledger_config=None, brief=None):
+        if ledger_config:
+            doc = Path(ledger_config["brief"])
+            box = QMessageBox(self)
+            box.setWindowTitle("信任外部协作台账")
+            box.setTextFormat(Qt.PlainText)
+            box.setText(f"标准级任务书：{doc}\n将以当前用户权限运行以下本地脚本并写入验收记录：\n"
+                        + "\n".join(f"{doc.parent.parent / 'scripts' / (name + '.py')}\nSHA256 {stamp}"
+                                    for name, stamp in ledger_config["scripts"].items())
+                        + "\n仅信任你核实过的协作目录。是否继续？")
+            box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+            box.setDefaultButton(QMessageBox.No)
+            if box.exec() != QMessageBox.Yes:
+                return False
+        policy = (
+            "每轮用当前 Python 在临时副本执行 unittest discover，限时120秒。副本不是安全沙箱。"
+            "测试可用你的权限执行任意代码，包括模型新增的代码。仅限可信项目。"
+            if verify
+            else "未开启本机测试，模型完成后需人工验收。"
+        )
+        if auto_team:
+            policy += "\n自动组队最多额外调用 4 次。Claude 和 Gemini 提名，Codex 比较方案，主管分工并终审。"
+        if track:
+            policy += "\n已开启代码记录。实施前会保存支持的源码，包括未提交文件。差异片段将留在本机，可能含敏感信息。"
+        if brief is not None:
+            box = QMessageBox(self)
+            box.setWindowTitle("确认 GPT 拟定的任务")
+            box.setTextFormat(Qt.PlainText)
+            box.setText(f"项目：{folder}\n最多 {limit} 轮 · 无 GitHub 授权\n{policy}\n"
+                        "三方将共享下方任务和报告，可修改项目并消耗额度。目录限制不等同于系统沙箱。\n\n"
+                        + brief)
+            send = box.addButton("确认派单", QMessageBox.AcceptRole)
+            cancel = box.addButton("继续讨论", QMessageBox.RejectRole)
+            box.setDefaultButton(cancel)
+            box.exec()
+            return box.clickedButton() is send
         return (
             QMessageBox.question(
                 self,
                 "实际派单",
-                f"项目：{folder}\n轮数：最多 {limit} 轮\n{w.gh_scope.describe(grants or [])}\n\n三家模型将共享目标和报告，可修改项目并消耗额度。\n目录限制不等同于系统沙箱。\n\n确认派单并继续？",
+                f"{policy}\n项目：{folder}\n轮数：最多 {limit} 轮\n{w.gh_scope.describe(grants or [])}\n\n三家模型将共享目标和报告，可修改项目并消耗额度。\n目录限制不等同于系统沙箱。\n\n确认派单并继续？",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )
             == QMessageBox.Yes
         )
 
+    def dispatch_chat(self, mid, goal):
+        if self.active:
+            return "已有任务运行中，未派单"
+        try:
+            if not self.folder.text().strip():
+                self.choose()
+            if not self.folder.text().strip():
+                return "未选择项目，未派单"
+            folder = w.allowed(self.folder.text())
+            n, verify = self.limit.value(), self.verify.isChecked()
+            w.api.bridge_path()
+            track = self.track.isChecked()
+            ledger = None
+            if self.use_ledger.isChecked():
+                if not verify:
+                    raise ValueError("外部台账需要启用本机测试验收")
+                ledger = w.ledger.bind(self.brief_path.text().strip(), folder, (w.ROOT, w.space.DATA))
+            if not self.confirm(folder, n, verify=verify, track=track, auto_team=True,
+                                ledger_config=ledger, brief=goal):
+                return "继续讨论，未派单"
+            uid = w.create(self.db, goal, folder, False, n, verify=verify,
+                           track=track, ledger_config=ledger, auto_team=True, chat_mid=mid)
+            self.track.setChecked(False)
+            self.use_ledger.setChecked(False)
+            self.brief_path.clear()
+            self.launch(uid, stay_in_chat=True)
+            return "已派单"
+        except Exception as exc:
+            return "请核查任务记录 · " + str(exc)
+
     def start(self):
         try:
-            demo = self.mode.currentIndex() == 0
-            folder = self.folder.text() if not demo else ""
+            goal = self.goal.toPlainText().strip()
+            if not goal or len(goal) > 5000:
+                raise ValueError("请输入 1–5000 字的协作目标")
+            folder = w.allowed(self.folder.text())
             n = self.limit.value()
-            grants = []
-            if not demo:
-                w.api.bridge_path()
-                folder = w.allowed(folder)
-                if self.push_targets is not None:
-                    grants = w.gh_scope.resolve(
-                        folder, self.push_targets.text(), self.reply_targets.text()
-                    )
-                if not self.confirm(folder, n, grants):
-                    return
+            w.api.bridge_path()
+            grants = w.gh_scope.resolve(folder, self.push_targets.text(), self.reply_targets.text())
+            ledger_config = None
+            if self.use_ledger.isChecked():
+                if not self.verify.isChecked() or not self.auto_team.isChecked() or grants:
+                    raise ValueError("外部台账需要自动组队、本机测试且不附加 GitHub 授权")
+                ledger_config = w.ledger.bind(self.brief_path.text().strip(), folder, (w.ROOT, w.space.DATA))
+            if not self.confirm(folder, n, grants, self.verify.isChecked(), self.track.isChecked(),
+                                self.auto_team.isChecked(), ledger_config):
+                return
             uid = w.create(
                 self.db,
-                self.goal.toPlainText().strip()
-                or ("本机演示 · 空列表边界检查" if demo else ""),
+                goal,
                 folder,
-                demo,
+                False,
                 n,
                 grants,
+                verify=self.verify.isChecked(),
+                track=self.track.isChecked(),
+                auto_team=self.auto_team.isChecked(),
+                ledger_config=ledger_config,
             )
             if self.push_targets is not None:
                 self.push_targets.clear()
                 self.reply_targets.clear()
             self.goal.clear()
+            self.track.setChecked(False)
+            self.auto_team.setChecked(False)
+            self.use_ledger.setChecked(False)
+            self.brief_path.clear()
             self.launch(uid)
         except Exception as e:
             QMessageBox.warning(self, "检查目标", str(e))
+
+    def open_board(self, pid=None):
+        if self.active:
+            QMessageBox.information(self, "项目工作台", "请先暂停或结束当前任务。")
+            return
+        from board_ui import Board
+        dialog = Board(self)
+        if pid:
+            dialog.projects.setCurrentIndex(dialog.projects.findData(pid))
+        dialog.exec()
+        dialog.timer.stop()
+        dialog.deleteLater()
+        self.shell.projects()
+        self.listed = None
+        self.refresh()
 
     def restore(self):
         j = json.loads(
@@ -1132,10 +1336,41 @@ class Studio(QWidget):
                 "select initial from jobs where uid=?", (self.selected,)
             ).fetchone()[0]
         )
-        if j["demo"] or self.confirm(j["folder"], j["limit"], j.get("grants")):
+        if j.get("planned"):
+            self.open_board()
+            return
+        if j["demo"] or self.confirm(
+            j["folder"],
+            j["limit"],
+            j.get("grants"),
+            bool(j.get("pinned")),
+            j.get("track", False),
+            j.get("auto_team", False),
+            j.get("ledger"),
+        ):
+            rejected = self.db.execute(
+                "select phase from ledger_ops where uid=? and done=-1", (self.selected,)
+            ).fetchone()
+            if rejected and j.get("ledger"):
+                marker = f"TrioRelay-{self.selected}-{rejected[0]}"
+                choice = QMessageBox.question(
+                    self, "登记曾被拒绝",
+                    f"请先查验收记录和失败经验，核对 {marker}。\n"
+                    "确认两处均未写入且已消除拒绝原因，才选“是”重试。选“否”只对账。",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if choice == QMessageBox.Yes:
+                    try:
+                        with w.recovery.exclusive(self.selected):
+                            w.ledger.authorize_retry(self.db, j["ledger"], self.selected, rejected[0])
+                    except Exception as exc:
+                        QMessageBox.warning(self, "登记核查", str(exc))
+                        return
             self.launch(self.selected)
 
-    def launch(self, uid):
+    def launch(self, uid, stay_in_chat=False):
+        self.groups.button(0).setChecked(True)
+        if not stay_in_chat:
+            self.shell.stack.setCurrentIndex(0)
         self.active = self.selected = uid
         self.stop = threading.Event()
         demo = json.loads(
@@ -1146,7 +1381,10 @@ class Studio(QWidget):
         self.set_state(
             ("模拟运行中" if demo else "实派运行中") + "  ·  " + uid[:8], "run"
         )
+        self.search.blockSignals(True)
         self.search.clear()
+        self.search.blockSignals(False)
+        self.listed = None
         self.pages.setCurrentIndex(1)
         self.refresh()
 
@@ -1175,6 +1413,11 @@ class Studio(QWidget):
         self.controls()
 
     def closeEvent(self, e):
+        if self.shell.live.busy:
+            self.shell.live.cancel.set()
+            self.shell.live.status.setText("正在结束连接，完成后可关闭")
+            e.ignore()
+            return
         if self.active:
             self.halt()
             e.ignore()
@@ -1194,6 +1437,6 @@ if __name__ == "__main__":
         sys.exit(1)
     window = Studio()
     window.show()
-    if "--demo" in sys.argv:
-        window.start()
+    window.shell.live.open()
+    window.shell.live.restore_account()
     sys.exit(app.exec())

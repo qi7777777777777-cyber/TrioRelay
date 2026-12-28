@@ -15,13 +15,14 @@ def main():
         panel.setAttribute(Qt.WA_DontShowOnScreen)
         panel.show()
         with patch.object(studio.w.api, "bridge", side_effect=AssertionError) as bridge:
-            panel.start()
+            uid = studio.w.create(panel.db, "离线回归")
+            panel.launch(uid)
             deadline = time.monotonic() + 20
             while panel.active and time.monotonic() < deadline:
                 app.processEvents()
                 time.sleep(0.02)
             app.processEvents()
-            assert not panel.active and panel.status == "通过", panel.status
+            assert not panel.active and panel.db.execute("select status from jobs where uid=?", (uid,)).fetchone()[0] == "通过"
             assert panel.db.execute("select count(*) from sends").fetchone()[0] == 3
             bridge.assert_not_called()
             if os.environ.get("SAVE_DEMO") == "1":
