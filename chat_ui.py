@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 import chat_rpc as rpc
+from chat_search import search_history
 from account_panel import Accounts
 
 
@@ -119,6 +120,10 @@ class Live(QWidget):
         self.s = shell.s
         self.db = self.s.db
         rpc.setup(self.db)
+        import project_flow as pf
+        self.flow = pf
+        pf.setup(self.db)
+        self.s.finished.connect(lambda *_: QTimer.singleShot(0, self.sync))
         self.s.changed.connect(self.progress)
         self.s.finished.connect(self.progress)
         self.root = Path(self.db.execute("pragma database_list").fetchone()[2]).parent
@@ -208,6 +213,7 @@ class Live(QWidget):
         tools = QHBoxLayout()
         inner.addLayout(tools)
         self.plus = button(tools, "plus", "添加图片", self.pick)
+        self.project_button = button(tools, None, "连续计划", lambda: self.flow.control(self), "继续计划", "limit")
         self.account = button(tools, None, "订阅账号", self.accounts, "账号", "mode")
         tools.addStretch()
         self.choose = button(tools, "bolt", "选择模型", self.models, "模型", "limit")
@@ -300,6 +306,12 @@ class Live(QWidget):
         self.shell.copy.setToolTip("复制对话")
 
     def sync(self):
+        plan = self.flow.current(self)
+        running = plan and self.s.active == plan[0]
+        draft = not self.s.active and self.flow.pending(self)
+        self.project_button.setVisible(bool(draft or (plan and plan[1] != "通过")))
+        self.project_button.setEnabled(bool(running or (not self.busy and not self.s.active)))
+        self.project_button.setText("暂停计划" if running else "查看计划" if draft else "继续计划")
         model = next(
             (m for m in self.profile.get("models", []) if m[0] == self.model), None
         )
@@ -331,9 +343,10 @@ class Live(QWidget):
 
     def history(self):
         items = self.s.chats
+        owner = self.profile.get("identity")
         items.clear()
-        for cid, title, _ in rpc.history(
-            self.db, self.slot, self.profile.get("identity")
+        for cid, title, _ in search_history(
+            self.db, self.slot, owner, self.s.chat_search.text()
         ):
             item = QListWidgetItem(title)
             item.setData(Qt.UserRole, cid)
@@ -343,6 +356,16 @@ class Live(QWidget):
                 items.setCurrentItem(item)
         items.setVisible(bool(items.count()))
         items.setFixedHeight(min(5, items.count()) * 32 + 2)
+        # Keep the box while a query hides every row, so it can be cleared.
+        self.s.chat_search.setVisible(
+            bool(owner and (items.count() or self.s.chat_search.text()))
+        )
+
+    def reset_query(self):
+        box = self.s.chat_search
+        box.blockSignals(True)
+        box.clear()
+        box.blockSignals(False)
 
     @staticmethod
     def proposal(reply):
@@ -373,7 +396,7 @@ class Live(QWidget):
             if status not in ("运行中", "待运行"):
                 detail = "\n".join(dict.fromkeys(x for x in (detail, check, report) if x))
             result.append((mid, status, detail))
-        return result
+        return sorted(result + self.flow.rows(self))
 
     def progress(self, *_):
         if self.cid and self.active() and self.jobs():
@@ -420,7 +443,18 @@ class Live(QWidget):
             goal = self.proposal(reply)
             if goal:
                 reply = reply.split("```triorelay-task")[0] + "\n\n**任务方案**\n\n" + goal
-            cursor.insertMarkdown(reply, flags)
+            try:
+                plan = self.flow.parse(reply)
+            except ValueError:
+                plan = None
+            if plan:
+                preamble = reply.split("```triorelay-plan", 1)[0].strip()
+                if preamble:
+                    cursor.insertMarkdown(preamble, flags)
+                    cursor.insertBlock()
+                cursor.insertText(self.flow.describe(plan))
+            else:
+                cursor.insertMarkdown(reply, flags)
             cursor.movePosition(QTextCursor.End)
             if mid in jobs:
                 status, detail = jobs[mid]
@@ -428,7 +462,10 @@ class Live(QWidget):
                 cursor.insertHtml("<b>团队进度 · " + escape(status) + "</b>")
                 if detail:
                     cursor.insertBlock(QTextBlockFormat(), QTextCharFormat())
-                    cursor.insertMarkdown(detail[:6000], flags)
+                    if plan:
+                        cursor.insertText(detail[:6000])
+                    else:
+                        cursor.insertMarkdown(detail[:6000], flags)
                     cursor.movePosition(QTextCursor.End)
                     if len(detail) > 6000:
                         cursor.insertBlock(QTextBlockFormat(), QTextCharFormat())
@@ -640,7 +677,12 @@ class Live(QWidget):
         jobs = self.jobs()
         if jobs:
             # Return only the state, never automatically upload local reports.
-            text = f"【TrioRelay 最近一次已派任务状态：{jobs[-1][1]}】\n" + text
+            status = jobs[-1][1].split(" · ", 1)[0]
+            text = f"【TrioRelay 最近一次已派任务状态：{status}】\n" + text
+            plan = self.flow.current(self)
+            if plan:
+                facts = self.flow.context(self.db, plan[0], compact=True)
+                text = f"【本对话已确认计划和验收摘要，仅作背景，不授权执行】\n{facts}\n【用户消息】\n" + text
         args = (
             self.profile["identity"],
             self.model,
@@ -765,7 +807,14 @@ class Live(QWidget):
                 reply = self.db.execute("SELECT reply FROM chat_messages WHERE mid=? AND cid=?",
                                         (mid, self.cid)).fetchone()
                 goal = self.proposal(reply[0]) if reply else ""
-                if goal:
+                if reply and "```triorelay-plan" in reply[0]:
+                    try:
+                        plan = self.flow.parse(reply[0])
+                        self.render()
+                        self.flow.offer(self, mid, plan)
+                    except Exception as exc:
+                        self.status.setText(str(exc))
+                elif goal:
                     self.render()
                     result = self.s.dispatch_chat(mid, goal)
                     self.status.setText("" if result == "已派单" else result)
@@ -812,6 +861,7 @@ class Live(QWidget):
                     if old or self.slot != previous_slot:
                         self.clear()
                     self.cid = self.remote = None
+                    self.reset_query()
                 models = value["models"]
                 if (
                     old != value["identity"]
@@ -829,6 +879,7 @@ class Live(QWidget):
                     self.shell.stack.setCurrentWidget(self)
             elif self.target == self.slot:
                 self.cid = self.remote = self.model = None
+                self.reset_query()
                 if old:
                     self.clear()
             if kind == "done" and not value:

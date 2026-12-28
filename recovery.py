@@ -32,11 +32,15 @@ def exclusive(uid):
         kernel.CloseHandle(ctypes.c_void_p(handle))
 
 
-def start(db, rid):
+def start(db, rid, project_id=None):
     now = time.time()
+    expires = now + 1800
+    if project_id:
+        import project_flow
+        expires = project_flow.reserve(db, project_id, rid, now)
     db.execute(
         "insert into receipts(rid,started,tick,expires) values(?,?,?,?)",
-        (rid, now, time.monotonic(), now + 1800),
+        (rid, now, time.monotonic(), expires),
     )
 
 
@@ -47,7 +51,7 @@ def remaining(started, tick, expires):
         return 0
     if elapsed < 0:
         # Boot-relative ticks reset after a restart. Keep the original UTC limit.
-        return max(0, min(expires - now, 1800))
+        return max(0, min(expires - now, expires - started))
     return max(0, min(expires - now, expires - started - elapsed))
 
 

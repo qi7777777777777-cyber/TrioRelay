@@ -107,7 +107,7 @@ def organize(db, job, folder, stop, event):
                 db.execute(
                     "insert into council values(?,?,?,?,NULL)", (uid, index, agent, rid)
                 )
-                recovery.start(db, rid)
+                recovery.start(db, rid, job.get("project_id"))
             task = api.bridge(
                 "dispatch_task",
                 folder,

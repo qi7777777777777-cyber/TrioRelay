@@ -215,6 +215,13 @@ def sidebar(s):
     s.search.hide()
     s.project_box = QVBoxLayout()
     box.addLayout(s.project_box)
+    s.chat_search = QLineEdit()
+    s.chat_search.setPlaceholderText("搜索聊天")
+    s.chat_search.setAccessibleName("搜索聊天历史")
+    s.chat_search.setClearButtonEnabled(True)
+    s.chat_search.textChanged.connect(lambda _: s.shell.live.history())
+    s.chat_search.hide()
+    box.addWidget(s.chat_search)
     s.chats = QListWidget()
     s.chats.setStyleSheet(
         "QListWidget::item {height:31px;padding-left:10px;border-radius:9px;color:#49494e} QListWidget::item:selected {background:#eae9ed;color:#202124}"
@@ -447,9 +454,8 @@ class Shell(QWidget):
         if self.s.db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='plans'"
         ).fetchone():
-            for pid, name in self.s.db.execute(
-                "SELECT pid,name FROM plans WHERE folder <> '' ORDER BY rowid DESC LIMIT 4"
-            ):
+            import board
+            for pid, name, _ in board.manual_projects(self.s.db, recent=True):
                 text = self.fontMetrics().elidedText(name, Qt.ElideRight, 145)
                 button(
                     box,

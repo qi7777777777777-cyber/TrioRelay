@@ -773,7 +773,13 @@ class Studio(QWidget):
 
     def visible_status(self, uid, status):
         # 单窗口运行。库里是“运行中”但本窗口没有在跑，说明上次意外退出
-        return "已中断" if status == "运行中" and uid != self.active else status
+        if status == "运行中" and uid != self.active:
+            if self.active and self.db.execute(
+                "SELECT 1 FROM nodes WHERE uid=? AND pid=?", (uid, self.active)
+            ).fetchone():
+                return status
+            return "已中断"
+        return status
 
     def refresh(self):
         times = dict(
@@ -1336,6 +1342,12 @@ class Studio(QWidget):
                 "select initial from jobs where uid=?", (self.selected,)
             ).fetchone()[0]
         )
+        if j.get("project_id"):
+            row = self.db.execute("SELECT cid FROM chat_plans JOIN chat_messages USING(mid) WHERE pid=?",
+                                  (j["project_id"],)).fetchone()
+            if row:
+                self.shell.live.open(row[0])
+            return
         if j.get("planned"):
             self.open_board()
             return

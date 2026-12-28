@@ -359,6 +359,13 @@ class Server:
                 "The desktop host can dispatch a team (Codex, Claude, Gemini) after confirmation. "
                 "Only when the latest user message explicitly requests execution or delegation, "
                 "and the scope is clear, end with exactly one fenced block tagged triorelay-task. "
+                "For multiple dependent development tasks use INSTEAD one final fenced block "
+                "tagged triorelay-plan containing only strict JSON in this format: "
+                '{"name":"short name","decision":"agreed shared scope and constraints",'
+                '"steps":[{"title":"title","goal":"implementation and acceptance criteria","files":["src/a.py"]}]}. '
+                "Use 2 to 36 separate sequential steps, each depends on the previous one. "
+                "List exact relative filenames only, include each new test file, do not edit existing tests. "
+                "No other fenced blocks, no model names or commands to commit. "
                 "Inside write a self-contained brief under 5000 characters based on the agreed plan, "
                 "including scope, constraints, role responsibilities and acceptance tests. "
                 "Describe implementer, independent reviewer and supervisor by role only. "

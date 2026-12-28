@@ -34,6 +34,23 @@ def setup(db):
     """)
 
 
+def manual_projects(db, *, recent=False):
+    query="SELECT pid,name,folder FROM plans WHERE 1"
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='chat_plans'").fetchone():
+        query+=" AND pid NOT IN (SELECT pid FROM chat_plans)"
+    if recent:
+        query+=" AND folder<>'' ORDER BY rowid DESC LIMIT 4"
+    else:
+        query+=" ORDER BY rowid"
+    return db.execute(query)
+
+
+def manual(db, pid):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='chat_plans'").fetchone() and db.execute(
+            "SELECT 1 FROM chat_plans WHERE pid=?", (pid,)).fetchone():
+        raise ValueError("连续计划请在原聊天中管理")
+
+
 def project(db, name, folder=""):
     if not name.strip() or len(name) > 80:
         raise ValueError("请输入 1–80 字项目名")
@@ -70,6 +87,7 @@ def validate(goal):
 
 
 def add(db, pid, goal, deps=()):
+    manual(db, pid)
     validate(goal)
     with recovery.exclusive("plan-" + pid), db:
         db.execute("BEGIN IMMEDIATE")
@@ -91,6 +109,7 @@ def log(db, t, text):
 
 
 def revise(db, pid, node, goal):
+    manual(db, pid)
     validate(goal)
     with recovery.exclusive("plan-" + pid), db:
         db.execute("BEGIN IMMEDIATE")
@@ -131,6 +150,7 @@ def fingerprint(folder):
 
 
 def run(db, pid, stop):
+    manual(db, pid)
     with recovery.exclusive("plan-" + pid):
         while not stop.is_set():
             _, folder, seal = info(db, pid)
@@ -240,6 +260,7 @@ def report(db, pid):
 
 
 def rebase(db, pid, old, new, inflight=False):
+    manual(db, pid)
     with recovery.exclusive("plan-" + pid), db:
         db.execute("BEGIN IMMEDIATE")
         _, folder, seal = info(db, pid)
@@ -257,6 +278,7 @@ def rebase(db, pid, old, new, inflight=False):
 
 
 def resolve(db, pid, node, uid):
+    manual(db, pid)
     """Only after the operator independently confirms the remote worker stopped."""
     with recovery.exclusive("plan-" + pid), recovery.exclusive(uid), db:
         db.execute("BEGIN IMMEDIATE")

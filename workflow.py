@@ -84,7 +84,7 @@ def connect(file=None):
 
 def create(
     db, goal, folder="", demo=True, limit=3, grants=None, verify=False, track=False,
-    *, bind=None, auto_team=False, ledger_config=None, chat_mid=None
+    *, bind=None, auto_team=False, ledger_config=None, chat_mid=None, project_id=None
 ):
     if auto_team and (demo or grants):
         raise ValueError("自动组队仅用于未附加 GitHub 授权的实际任务")
@@ -128,6 +128,10 @@ def create(
             raise ValueError("未找到可固定的 test*.py，请改用人工验收")
     if bind:
         j["planned"] = True
+    if project_id:
+        if not (bind and auto_team and verify):
+            raise ValueError("连续计划需要绑定、自动组队及测试")
+        j["project_id"] = project_id
     with db:
         db.execute(
             "insert into jobs values(?,?,?)",
@@ -235,7 +239,7 @@ def _execute(db, uid, stop, notify):
                             "insert into activity values(?,datetime('now','localtime'),'registration',?,'',?)",
                             (uid, step, f"派单前登记 · 第 {step // 3 + 1} 轮 · {agent} · {purpose} · {rid}"),
                         )
-                    recovery.start(db, rid)
+                recovery.start(db, rid, initial.get("project_id"))
             task = (
                 "demo-" + rid[:8]
                 if j["demo"]
@@ -314,7 +318,10 @@ def _execute(db, uid, stop, notify):
                 folder = allowed(j["folder"])
                 if inserted:
                     event("正在隔离副本中运行本机测试", "testing", j["step"])
-                    result = verification.verify(folder, initial["pinned"], stop)
+                    if initial.get("project_id"):
+                        result = verification.verify(folder, initial["pinned"], stop, timeout=300)
+                    else:
+                        result = verification.verify(folder, initial["pinned"], stop)
                     result["stamp"] = db.execute(
                         "select datetime('now','localtime')"
                     ).fetchone()[0]

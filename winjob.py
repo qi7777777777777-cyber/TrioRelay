@@ -75,7 +75,10 @@ def run(script, folder, output, timeout, stop=None):
                 "NUMBER_OF_PROCESSORS",
             }
         }
-        env.update(TEMP=str(output.parent), TMP=str(output.parent))
+        # Give libraries an isolated home without exposing the operator's profile.
+        home = str(output.parent)
+        env.update(TEMP=home, TMP=home, USERPROFILE=home, LOCALAPPDATA=home,
+                   APPDATA=home, QT_QPA_PLATFORM="offscreen")
         cmd = subprocess.list2cmdline(
             [sys.executable, "-I", "-B", "-c", script, str(output)]
         )

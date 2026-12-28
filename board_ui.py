@@ -80,9 +80,7 @@ class Board(QDialog):
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
         self.layout_box.addWidget(self.output, 2)
-        for pid, name, folder in self.db.execute(
-            "SELECT pid,name,folder FROM plans ORDER BY rowid"
-        ):
+        for pid, name, folder in board.manual_projects(self.db):
             if folder or include_fixtures:
                 self.insert(pid, name, folder)
         self.projects.currentIndexChanged.connect(self.refresh)
