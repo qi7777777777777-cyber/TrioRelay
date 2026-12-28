@@ -17,6 +17,10 @@ class ChatError(Exception):
     pass
 
 
+class QuotaError(ChatError):
+    pass
+
+
 class AuthorizationError(ChatError):
     pass
 
@@ -30,6 +34,10 @@ def check_service_error(error):
         "unauthorized", "token expired", "invalid_grant", "invalid refresh token"
     )):
         raise AuthorizationError("官方授权未通过，请在订阅账号中核对登录")
+    if (error.get("codexErrorInfo") == "usageLimitExceeded" or
+            error.get("code") in ("usage_limit_reached", "usage_limit_exceeded") or
+            "you've hit your usage limit" in message or "usage limit reached" in message):
+        raise QuotaError("当前账号额度已用尽，原消息不会自动重发")
     if any(key in message for key in (
         "network", "timeout", "timed out", "dns", "connection refused",
         "stream disconnected", "error sending request", "failed to connect"
@@ -51,6 +59,8 @@ def setup(db):
     CREATE TABLE IF NOT EXISTS chat_accounts(
         slot INTEGER PRIMARY KEY, binary TEXT, digest TEXT, owner TEXT);
     INSERT OR IGNORE INTO chat_accounts SELECT slot,binary,digest,owner FROM chat_resume;
+    CREATE TABLE IF NOT EXISTS chat_settings(name TEXT PRIMARY KEY, value INTEGER);
+    INSERT OR IGNORE INTO chat_settings VALUES('auto_switch',1);
     UPDATE chat_messages SET state='中断' WHERE state='生成中';
     """)
 
@@ -147,6 +157,63 @@ def environment(slot, root):
     elif slot != 0:
         raise ChatError("未知配置")
     return env
+
+
+def quota_state(info):
+    """Only explicit, current usage readings authorize a switch."""
+    import time
+    known = False
+    for w in info.get("windows", ()):
+        used, reset = w.get("usedPercent"), w.get("resetsAt")
+        if type(used) not in (int, float) or not 0 <= used <= 100:
+            continue
+        if reset is not None and (type(reset) not in (int, float) or reset <= time.time()):
+            continue
+        if used == 100:
+            return "empty"
+        known = True
+    return "available" if known else "unknown"
+
+
+def route_accounts(root, binary, primary, owner, records, reason, stop):
+    profiles, errors = {}, {}
+    selected = None
+    empty = reason == "limit"
+    if reason == "send":
+        with Server(primary, root, binary) as client:
+            live = client.inspect()
+        if live.get("identity") != owner:
+            raise ChatError("当前账号身份已变化，未发送。请重新核对账号。")
+        profiles[primary] = live
+        empty = quota_state(live) == "empty"
+        if not empty:
+            return profiles, errors, primary
+    for slot, path, stamp, expected in records:
+        if stop.is_set():
+            break
+        if slot == primary:
+            continue
+        try:
+            if not binary or Path(binary[0]) != Path(path) or binary[1] != stamp:
+                raise ChatError("程序已变化，请重新确认")
+            with Server(slot, root, binary) as client:
+                info = client.inspect()
+            if not info:
+                profiles[slot] = {}
+                continue
+            if info.get("identity") != expected:
+                raise ChatError("账号身份已变化，请手动核对")
+            profiles[slot] = info
+            if (expected != owner and info.get("models") and quota_state(info) == "available"
+                    and selected is None):
+                selected = slot
+                if reason != "restore":
+                    break
+        except ChatError as exc:
+            errors[slot] = str(exc)
+        except Exception:
+            errors[slot] = "暂时无法核验，已保留账号"
+    return profiles, errors, selected
 
 
 class Server:

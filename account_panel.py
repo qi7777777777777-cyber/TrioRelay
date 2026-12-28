@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QDialog,
+    QCheckBox,
     QFrame,
     QLabel,
     QHBoxLayout,
@@ -241,7 +242,11 @@ class Accounts(QDialog):
         self.feedback = label("", "alert")
         self.feedback.setWordWrap(True)
         box.addWidget(self.feedback)
-        note = label("重置时间按本机时区显示。额度仅供参考，不代表实际账单。")
+        self.auto_switch = QCheckBox("GPT 额度用尽后自动切换到下一个可用账号")
+        self.auto_switch.setChecked(live.auto_switch)
+        self.auto_switch.toggled.connect(live.set_switch)
+        box.addWidget(self.auto_switch)
+        note = label("按列表顺序切换。旧对话和附件不会转发，已发送的消息不会重发。时间为本地时间。")
         note.setWordWrap(True)
         box.addWidget(note)
         area = live.screen().availableGeometry()
@@ -368,6 +373,7 @@ class Accounts(QDialog):
 
     def refresh(self):
         live = self.live
+        self.auto_switch.setEnabled(not live.busy)
         self.add_btn.setEnabled(not live.busy)
         self.setup_btn.setEnabled(not live.busy)
         errors = live.account_errors
@@ -397,6 +403,10 @@ class Accounts(QDialog):
             ][i if i < 4 else 1]
             if info and is_gpt:
                 detail = "ChatGPT · " + info["identity"][:6]
+            elif is_gpt and i in live.remembered:
+                row = live.db.execute("SELECT owner FROM chat_accounts WHERE slot=?", (i,)).fetchone()
+                if row:
+                    detail = "已保存 · " + row[0][:6]
             sub.setText(detail)
             observed = live.observed.get(i)
             tip = "更新于 " + observed if observed else "尚未获取"
@@ -443,18 +453,17 @@ class Accounts(QDialog):
                     if status != "不可用":
                         status = "已用尽"
                     colors = ("#ad551c", "#fff1db")
-            active = live.busy in ("inspect", "bridge", "login") and (
-                target == i or (not is_gpt and live.busy == "bridge")
-            )
+            active = (live.busy in ("inspect", "login") and target == i
+                      if is_gpt else live.checking_workers)
             if i in errors:
-                title, status = "重试", "失败"
+                title, status = "重试", "已保存" if i in live.remembered else "失败"
                 colors = ("#b23d31", "#ffebe8")
             if active:
-                status = "登录中" if live.busy == "login" else "检查中"
-                title = "取消登录" if live.busy == "login" else "请稍候"
+                status = "登录中" if is_gpt and live.busy == "login" else "检查中"
+                title = "取消登录" if is_gpt and live.busy == "login" else "请稍候"
                 colors = ("#265ec7", "#eaf1ff")
             button.setText(title)
-            button.setEnabled(not live.busy or (active and live.busy == "login"))
+            button.setEnabled((not live.busy or (active and live.busy == "login")) if is_gpt else not active)
             button.setAccessibleName(live.names[i] + " " + title)
             more.setEnabled(not live.busy)
             badge(state, status, *colors, 11)

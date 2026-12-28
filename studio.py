@@ -390,6 +390,7 @@ class Studio(QWidget):
         from setup_ui import ToolsDialog
 
         ToolsDialog(self).exec()
+        self.shell.live.check_workers()
 
     def show_storage(self):
         from space_ui import SpaceDialog
@@ -1450,5 +1451,5 @@ if __name__ == "__main__":
     window = Studio()
     window.show()
     window.shell.live.open()
-    window.shell.live.restore_account()
+    window.shell.live.startup()
     sys.exit(app.exec())
