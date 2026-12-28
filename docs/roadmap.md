@@ -1,5 +1,7 @@
 # TrioRelay 2.0 开发路线
 
+> 历史技术记录。下文的阶段编号属于早期版本。当前产品主线看 [产品需求](product.md)，阶段状态和待验收项看 [进度表](progress.md)。
+
 ## 第一、二阶段 · 当前工作树
 
 保留 PySide6、LangGraph 和 SQLite。界面只提交目标与授权，workflow 决定状态，adapter 只派单和读取，verification 负责本机取证。模型报告仅供参考。演示仍模拟通过，历史记录不追溯认证。

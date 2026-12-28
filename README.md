@@ -1,5 +1,9 @@
 # TrioRelay
 
+[产品需求](docs/product.md) · [当前进度与验收](docs/progress.md) · [接手约定](AGENTS.md) · [技术沿革](docs/roadmap.md)
+
+从源码启动用 `start.cmd`。开发时运行 `check.cmd` 检查本地回归。线上派单和安装包需要分别验证。
+
 **把一次编程任务交给三个角色，逐轮实施、检查和验收。**
 
 TrioRelay is a Windows desktop coordinator for implementation, independent review and acceptance. Live runs require a compatible external bridge.
