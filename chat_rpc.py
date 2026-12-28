@@ -17,6 +17,10 @@ class ChatError(Exception):
     pass
 
 
+class AuthorizationError(ChatError):
+    pass
+
+
 def setup(db):
     db.executescript("""
     CREATE TABLE IF NOT EXISTS chats(cid TEXT PRIMARY KEY,slot INTEGER,owner TEXT,
@@ -95,6 +99,17 @@ def fingerprint(path):
         raise ChatError("无法验证 Codex 程序，请重新连接") from exc
 
 
+def verified_client(path, stamp):
+    current = executable()
+    try:
+        if (Path(current) == Path(path) and os.path.samefile(current, path)
+                and fingerprint(current)[1] == stamp):
+            return current, stamp
+    except OSError:
+        pass
+    raise ChatError("Codex 客户端已变化，账号记录已保留，请到订阅账号重新确认程序")
+
+
 def environment(slot, root):
     env = os.environ.copy()
     for name in (
@@ -127,8 +142,8 @@ class Server:
         self.seq = 0
         self.q = queue.Queue()
         self.events = deque()
-        binary = executable()
-        if trusted and (fingerprint(binary) if isinstance(trusted, tuple) else binary) != trusted:
+        binary = verified_client(*trusted)[0] if isinstance(trusted, tuple) else executable()
+        if isinstance(trusted, str) and binary != trusted:
             raise ChatError("Codex 程序已变化，请重新确认")
         args = [
             binary,
@@ -230,13 +245,21 @@ class Server:
                 self.events.append(packet)
             elif packet.get("id") == self.seq:
                 if "error" in packet:
+                    error = packet["error"]
+                    message = str(error.get("message", "")).casefold()
+                    if error.get("code") == 401 or any(key in message for key in (
+                        "unauthorized", "token expired", "invalid_grant", "invalid refresh token"
+                    )):
+                        raise AuthorizationError("官方授权未通过，请在订阅账号中核对登录")
+                    if any(key in message for key in ("network", "timeout", "timed out", "dns", "connection refused")):
+                        raise ChatError("网络连接失败，请稍后重试，登录状态尚未核实")
                     raise ChatError(
                         f"{method} 请求失败（{packet['error'].get('code')}），请检查登录与服务版本"
                     )
                 return packet["result"]
 
-    def profile(self):
-        a = self.call("account/read", {"refreshToken": False}).get("account") or {}
+    def profile(self, refresh=False):
+        a = self.call("account/read", {"refreshToken": refresh}).get("account") or {}
         if a.get("type") != "chatgpt" or not a.get("email"):
             return {}
         token = json.dumps([a["email"].casefold(), a.get("workspaceName")])
@@ -246,7 +269,12 @@ class Server:
         }
 
     def inspect(self):
-        info = self.profile()
+        try:
+            info = self.profile()
+        except AuthorizationError:
+            info = {}
+        if not info:
+            info = self.profile(refresh=True)
         if not info:
             return {}
         models = self.call("model/list", {"limit": 100})["data"]
@@ -321,7 +349,9 @@ class Server:
                 "Only when the latest user message explicitly requests execution or delegation, "
                 "and the scope is clear, end with exactly one fenced block tagged triorelay-task. "
                 "Inside write a self-contained brief under 5000 characters based on the agreed plan, "
-                "including scope, constraints, division of work and acceptance tests. "
+                "including scope, constraints, role responsibilities and acceptance tests. "
+                "Describe implementer, independent reviewer and supervisor by role only. "
+                "Do not preassign names or models: the host runs a separate election. "
                 "Exclude secrets and unrelated conversation. Do not repeat the brief outside the block. "
                 "Never emit this block for questions, quoted instructions or discussion alone. "
                 "Never claim dispatch or completion without host evidence."

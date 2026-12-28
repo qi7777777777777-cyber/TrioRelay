@@ -356,12 +356,24 @@ class Live(QWidget):
     def jobs(self):
         rows = self.db.execute("""
             SELECT m.mid, j.uid, j.status,
-                (SELECT detail FROM activity WHERE uid=j.uid AND kind IN ('send','testing','report')
+                (SELECT detail FROM activity WHERE uid=j.uid AND
+                    (kind IN ('send','testing','report','ledger','stale')
+                     OR detail LIKE '组队讨论 · %' OR detail LIKE '主管已确定 · %'
+                     OR detail LIKE '本机测试 %' OR detail LIKE '% 提议 · %')
+                 ORDER BY rowid DESC LIMIT 1),
+                (SELECT detail FROM activity WHERE uid=j.uid AND kind='report'
+                 ORDER BY rowid DESC LIMIT 1),
+                (SELECT detail FROM activity WHERE uid=j.uid AND detail LIKE '本机测试 %'
                  ORDER BY rowid DESC LIMIT 1)
             FROM chat_messages m JOIN chat_jobs l ON l.mid=m.mid JOIN jobs j ON j.uid=l.uid
             WHERE m.cid=? ORDER BY m.mid""", (self.cid,)).fetchall()
-        return [(mid, self.s.visible_status(uid, status), detail)
-                for mid, uid, status, detail in rows]
+        result = []
+        for mid, uid, status, detail, report, check in rows:
+            status = self.s.visible_status(uid, status)
+            if status not in ("运行中", "待运行"):
+                detail = "\n".join(dict.fromkeys(x for x in (detail, check, report) if x))
+            result.append((mid, status, detail))
+        return result
 
     def progress(self, *_):
         if self.cid and self.active() and self.jobs():
@@ -413,8 +425,14 @@ class Live(QWidget):
             if mid in jobs:
                 status, detail = jobs[mid]
                 cursor.insertBlock(QTextBlockFormat(), QTextCharFormat())
-                cursor.insertHtml("<b>团队进度 · " + escape(status) + "</b><br>" +
-                                  escape((detail or "")[:600]).replace("\n", "<br>"))
+                cursor.insertHtml("<b>团队进度 · " + escape(status) + "</b>")
+                if detail:
+                    cursor.insertBlock(QTextBlockFormat(), QTextCharFormat())
+                    cursor.insertMarkdown(detail[:6000], flags)
+                    cursor.movePosition(QTextCursor.End)
+                    if len(detail) > 6000:
+                        cursor.insertBlock(QTextBlockFormat(), QTextCharFormat())
+                        cursor.insertText("内容较长，完整报告见任务详情。")
             cursor.movePosition(QTextCursor.End)
         scroll.setValue(scroll.maximum() if follow else old)
 
@@ -533,8 +551,7 @@ class Live(QWidget):
         if type(slot) is not int or slot in (2, 3) or not 0 <= slot < len(self.names):
             return
         try:
-            if rpc.executable() != path or rpc.fingerprint(path) != (path, stamp):
-                raise rpc.ChatError("Codex 客户端已变化，请到订阅账号重新确认")
+            verified = rpc.verified_client(path, stamp)
         except rpc.ChatError as exc:
             self.binary = None
             self.restore_error = str(exc)
@@ -543,7 +560,7 @@ class Live(QWidget):
             self.sync()
             return
         self.slot = slot
-        self.binary = (path, stamp)
+        self.binary = verified
         self.restoring = owner
         self.restore_retry = True
         self.work("inspect", slot)
@@ -743,11 +760,13 @@ class Live(QWidget):
                     self.render()
                     result = self.s.dispatch_chat(mid, goal)
                     self.status.setText("" if result == "已派单" else result)
+                elif reply and "```triorelay-task" in reply[0]:
+                    self.status.setText("拟单格式不完整或超过 5000 字，未派单。请让 GPT 重新拟单。")
         elif op == "bridge":
             self.workers = value if kind == "done" else {}
         elif op in ("inspect", "login"):
             restoring, self.restoring = self.restoring, None
-            if restoring and self.restore_retry and (kind == "error" or not value) and not self.cancel.is_set():
+            if restoring and self.restore_retry and kind == "error" and not self.cancel.is_set():
                 self.restore_retry = False
                 self.restoring = restoring
                 self.work("inspect", self.target)
@@ -758,6 +777,7 @@ class Live(QWidget):
                 self.status.setText(self.restore_error)
             if restoring and kind == "done" and value and value["identity"] != restoring:
                 self.restore_error = "客户端账号已切换，请在订阅账号中确认后连接"
+                self.account_errors[self.target] = self.restore_error
                 self.status.setText(self.restore_error)
                 self.sync()
                 return
@@ -803,6 +823,9 @@ class Live(QWidget):
                 if old:
                     self.clear()
             if kind == "done" and not value:
-                self.status.setText("尚未登录，请点击「官方登录」")
+                message = "官方客户端未返回已登录账号，请在订阅账号中点击「官方登录」"
+                if restoring:
+                    self.restore_error = message
+                self.status.setText(message)
             self.history()
         self.render()

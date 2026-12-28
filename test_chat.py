@@ -9,6 +9,38 @@ import chat_rpc as rpc
 
 
 class Protocol(unittest.TestCase):
+    def test_explicit_auth_failure_takes_priority_and_refreshes_only_once(self):
+        client = rpc.Server.__new__(rpc.Server)
+        client.seq = 0
+        replies = [{"id": i, "error": {"code": 401, "message": "token timeout secret"}}
+                   for i in (1, 2)]
+        with patch.object(client, "send") as send, patch.object(client, "receive", side_effect=replies):
+            with self.assertRaises(rpc.AuthorizationError) as err:
+                client.inspect()
+            self.assertNotIn("secret", str(err.exception))
+            self.assertEqual([c.args[0]["params"]["refreshToken"] for c in send.call_args_list],
+                             [False, True])
+
+    def test_restore_empty_account_refreshes_once(self):
+        client = rpc.Server.__new__(rpc.Server)
+        account = {"type": "chatgpt", "email": "test@example.invalid"}
+        with patch.object(client, "call", side_effect=[
+            {"account": None}, {"account": account}, {"data": []}, {"rateLimits": {}}
+        ]) as call:
+            self.assertTrue(client.inspect().get("identity"))
+            self.assertEqual([x.args[1] for x in call.call_args_list if x.args[0]=="account/read"],
+                             [{"refreshToken": False}, {"refreshToken": True}])
+
+    def test_account_network_error_is_not_logout(self):
+        client = rpc.Server.__new__(rpc.Server)
+        client.seq = 0
+        with patch.object(client, "send"), patch.object(client, "receive", return_value={
+            "id": 1, "error": {"code": -32000, "message": "network timeout secret"}
+        }):
+            with self.assertRaisesRegex(rpc.ChatError, "网络") as error:
+                client.inspect()
+            self.assertNotIn("secret", str(error.exception))
+
     def test_bad_worker_report(self):
         from account_usage import inspect_workers
 
@@ -248,7 +280,20 @@ class Protocol(unittest.TestCase):
                     self.assertIn("团队进度", v.view.toPlainText())
                     self.assertNotIn("triorelay-task", v.view.toPlainText())
                     self.assertEqual(confirm.call_args.kwargs["brief"], "按约定检查登录并补测试")
+                    uid = launch.call_args.args[0]
+                    s.db.execute("UPDATE jobs SET status='运行中' WHERE uid=?", (uid,))
+                    s.active = uid
+                    for kind, detail in [("note", "组队讨论 · Claude"), ("report", "**主管复核**"),
+                                         ("note", "本机测试 3 项"), ("ledger", "外部台账已核实")]:
+                        s.db.execute("INSERT INTO activity(uid,kind,detail) VALUES(?,?,?)",
+                                     (uid, kind, detail))
+                        self.assertEqual(v.jobs()[0][2], detail)
+                    s.active = None
+                    s.db.execute("UPDATE jobs SET status='通过' WHERE uid=?", (uid,))
                     v.render()
+                    for label in ("外部台账已核实", "本机测试 3 项", "主管复核"):
+                        self.assertIn(label, v.view.toPlainText())
+                    self.assertNotIn("**主管复核**", v.view.toPlainText())
                     launch.assert_called_once()
                 self.assertEqual(s.chats.count(), 1)
                 v.target = 1

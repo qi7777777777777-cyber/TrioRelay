@@ -67,6 +67,11 @@ class ConversationTest(unittest.TestCase):
                         v.restore_account()
                         work.assert_called_once_with("inspect", 1)
                         work.reset_mock()
+                        if os.name == "nt":
+                            with patch.object(chat_ui.rpc, "executable", return_value=str(exe).swapcase()):
+                                v.restore_account()
+                                work.assert_called_once_with("inspect", 1)
+                                work.reset_mock()
                         v.slot = 0
                         exe.write_bytes(b"changed")
                         v.restore_account()
